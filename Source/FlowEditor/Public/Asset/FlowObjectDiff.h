@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "Editor/Kismet/Private/DiffControl.h"
+#include "Editor/Kismet/Internal/DiffControl.h"
 
 class FBlueprintDifferenceTreeEntry;
 class FDetailsDiff;
