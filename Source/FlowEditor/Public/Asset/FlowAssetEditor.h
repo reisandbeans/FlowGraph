@@ -1,8 +1,8 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "EditorUndoClient.h"
+#include "Delegates/Delegate.h"
 #include "Misc/NotifyHook.h"
 #include "Toolkits/AssetEditorToolkit.h"
 #include "Toolkits/IToolkitHost.h"
@@ -20,14 +20,19 @@ class IDetailsView;
 class SDockableTab;
 class SGraphEditor;
 class UEdGraphNode;
+class UEdGraphPin;
 struct FSlateBrush;
+struct FPropertyAndParent;
 struct FPropertyChangedEvent;
 struct Rect;
 
+/**
+ * Based class for toolkits used to edit assets built around the Flow Graph. 
+ */
 class FLOWEDITOR_API FFlowAssetEditor : public FAssetEditorToolkit, public FEditorUndoClient, public FGCObject, public FNotifyHook
 {
 public:
-	/**	The tab ids for all the tabs used */
+	/* The tab ids for all the tabs used. */
 	static const FName DetailsTab;
 	static const FName GraphTab;
 	static const FName PaletteTab;
@@ -36,7 +41,7 @@ public:
 	static const FName ValidationLogTab;
 	
 protected:
-	/** The Flow Asset being edited */
+	/* The Flow Asset being edited. */
 	TObjectPtr<UFlowAsset> FlowAsset;
 
 	TSharedPtr<class FFlowAssetToolbar> AssetToolbar;
@@ -51,20 +56,24 @@ protected:
 	TSharedPtr<class SFindInFlow> SearchBrowser;
 #endif
 
-	/** Runtime message log, with the log listing that it reflects */
+	/* Runtime message log, with the log listing that it reflects. */
 	TSharedPtr<class SWidget> RuntimeLog;
 	TSharedPtr<class IMessageLogListing> RuntimeLogListing;
 
-	/** Asset Validation message log, with the log listing that it reflects */
+	/* Asset Validation message log, with the log listing that it reflects. */
 	TSharedPtr<class SWidget> ValidationLog;
 	TSharedPtr<class IMessageLogListing> ValidationLogListing;
 
+	/* Assigned by the Asset opened for editing. */
+	bool bCanEditInPIE = false;
+
 private:
-	/** The current UI selection state of this editor */
+	/* The current UI selection state of this editor. */
 	FName CurrentUISelection;
 
+	FDelegateHandle FlowGraphEditorSettingsChangedHandle;
+
 public:
-	FFlowAssetEditor();
 	virtual ~FFlowAssetEditor() override;
 
 	UFlowAsset* GetFlowAsset() const { return FlowAsset; }
@@ -103,10 +112,14 @@ public:
 	// FAssetEditorToolkit
 	virtual void InitToolMenuContext(FToolMenuContext& MenuContext) override;
 	virtual void PostRegenerateMenusAndToolbars() override;
+protected:
 	virtual void SaveAsset_Execute() override;
 	virtual void SaveAssetAs_Execute() override;
+	virtual void OnAssetsSaved(const TArray<UObject*>& SavedObjects) override;
+	virtual void OnAssetsSavedAs(const TArray<UObject*>& SavedObjects) override;
 	// --
 
+public:
 	bool IsTabFocused(const FTabId& TabId) const;
 
 private:
@@ -117,36 +130,44 @@ private:
 	TSharedRef<SDockTab> SpawnTab_Search(const FSpawnTabArgs& Args) const;
 	TSharedRef<SDockTab> SpawnTab_ValidationLog(const FSpawnTabArgs& Args) const;
 
-	void DoPresaveAssetUpdate();
+	void DoPreSaveAssetUpdate() const;
 
 public:
-	/** Edits the specified FlowAsset object */
-	void InitFlowAssetEditor(const EToolkitMode::Type Mode, const TSharedPtr<class IToolkitHost>& InitToolkitHost, UObject* ObjectToEdit);
+	/* Edits the specified FlowAsset object. */
+	virtual void InitFlowAssetEditor(const EToolkitMode::Type Mode, const TSharedPtr<class IToolkitHost>& InitToolkitHost, UObject* ObjectToEdit);
 
 protected:
 	virtual void CreateToolbar();
 	virtual void BindToolbarCommands();
-	virtual void InitalizeExtenders();
 	
-	virtual void RefreshAsset();
 	virtual void RefreshDetails();
+	void ShowAssetDefaults() const;
+
+	virtual void RefreshAsset();
+	
+	virtual void TryValidateOnAssetSave(const TArray<UObject*>& SavedObjects) const;
+	virtual void ValidateAsset(FFlowMessageLog& MessageLog);
 
 private:
 	void ValidateAsset_Internal();
 
 protected:
-	virtual void ValidateAsset(FFlowMessageLog& MessageLog);
+	virtual void AutoFormatGraph();
+	
 	virtual void SearchInAsset();
 
-	void EditAssetDefaults_Clicked() const;
-
-	virtual void GoToParentInstance();
-	virtual bool CanGoToParentInstance();
+	static void ContinueFlowExecution();
+	static void StopFlowExecution();
+	static bool IsFlowExecutionHalted();
+	static class UFlowDebugEditorSubsystem* GetFlowDebugEditorSubsystem();
 
 	virtual void CreateWidgets();
 	virtual void CreateGraphWidget();
 
-	static bool CanEdit();
+	bool CanEdit() const;
+	void SetCanEditInPIE(bool bValue);
+
+	static bool IsPropertyVisible(const FPropertyAndParent& PropertyAndParent);
 
 public:
 	void SetUISelectionState(const FName SelectionOwner);
@@ -161,10 +182,8 @@ public:
 	// --
 #endif
 
-protected:
-	void OnLogTokenClicked(const TSharedRef<class IMessageToken>& Token) const;
-
 public:
-	// Find in flow
+	/* Find in flow */
 	void JumpToNode(const UEdGraphNode* Node) const;
+	void JumpToPin(const UEdGraphPin* Pin) const;
 };

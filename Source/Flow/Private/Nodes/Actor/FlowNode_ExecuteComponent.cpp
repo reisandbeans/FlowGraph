@@ -1,14 +1,17 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/Actor/FlowNode_ExecuteComponent.h"
+
 #include "Interfaces/FlowCoreExecutableInterface.h"
+#include "Interfaces/FlowPreloadableInterface.h"
 #include "Interfaces/FlowExternalExecutableInterface.h"
 #include "Interfaces/FlowContextPinSupplierInterface.h"
 #include "FlowAsset.h"
 #include "FlowLogChannels.h"
 #include "FlowSettings.h"
+#include "Types/FlowAutoDataPinsWorkingData.h"
 #include "Types/FlowInjectComponentsHelper.h"
 #include "Types/FlowInjectComponentsManager.h"
+
 #include "GameFramework/Actor.h"
 #include "Components/ActorComponent.h"
 
@@ -17,11 +20,13 @@
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowNode_ExecuteComponent)
 
 UFlowNode_ExecuteComponent::UFlowNode_ExecuteComponent()
-	: Super()
 {
 #if WITH_EDITOR
 	Category = TEXT("Actor");
 #endif
+
+	InputPins.Reset();
+	OutputPins.Reset();
 }
 
 void UFlowNode_ExecuteComponent::InitializeInstance()
@@ -70,40 +75,6 @@ void UFlowNode_ExecuteComponent::DeinitializeInstance()
 	Super::DeinitializeInstance();
 }
 
-void UFlowNode_ExecuteComponent::PreloadContent()
-{
-	Super::PreloadContent();
-
-	if (UActorComponent* ResolvedComp = TryResolveComponent())
-	{
-		if (IFlowCoreExecutableInterface* ComponentAsCoreExecutable = Cast<IFlowCoreExecutableInterface>(ResolvedComp))
-		{
-			ComponentAsCoreExecutable->PreloadContent();
-		}
-		else if (ResolvedComp->Implements<UFlowCoreExecutableInterface>())
-		{
-			IFlowCoreExecutableInterface::Execute_K2_PreloadContent(ResolvedComp);
-		}
-	}
-}
-
-void UFlowNode_ExecuteComponent::FlushContent()
-{
-	if (UActorComponent* ResolvedComp = TryResolveComponent())
-	{
-		if (IFlowCoreExecutableInterface* ComponentAsCoreExecutable = Cast<IFlowCoreExecutableInterface>(ResolvedComp))
-		{
-			ComponentAsCoreExecutable->FlushContent();
-		}
-		else if (ResolvedComp->Implements<UFlowCoreExecutableInterface>())
-		{
-			IFlowCoreExecutableInterface::Execute_K2_FlushContent(ResolvedComp);
-		}
-	}
-
-	Super::FlushContent();
-}
-
 void UFlowNode_ExecuteComponent::OnActivate()
 {
 	Super::OnActivate();
@@ -122,7 +93,7 @@ void UFlowNode_ExecuteComponent::OnActivate()
 		}
 		else
 		{
-			UE_LOG(LogFlow, Error, TEXT("Expected a valid UActorComponent that implemented the IFlowExternalExecutableInterface"));
+			UE_LOG(LogFlow, Error, TEXT("Expected a valid UActorComponent that implemented the IFlowExternalExecutableInterface (%s)"), *ResolvedComp->GetClass()->GetName());
 		}
 
 		if (IFlowCoreExecutableInterface* ComponentAsCoreExecutable = Cast<IFlowCoreExecutableInterface>(ResolvedComp))
@@ -135,7 +106,7 @@ void UFlowNode_ExecuteComponent::OnActivate()
 		}
 		else
 		{
-			UE_LOG(LogFlow, Error, TEXT("Expected a valid UActorComponent that implemented the IFlowCoreExecutableInterface"));
+			UE_LOG(LogFlow, Error, TEXT("Expected a valid UActorComponent that implemented the IFlowCoreExecutableInterface (%s)"), *ResolvedComp->GetClass()->GetName());
 		}
 	}
 }
@@ -176,6 +147,13 @@ void UFlowNode_ExecuteComponent::ForceFinishNode()
 
 void UFlowNode_ExecuteComponent::ExecuteInput(const FName& PinName)
 {
+	// Since this node implements IFlowPreloadableInterface,
+	// we need to call this to allow the PreloadHelper to intercept preload-specific PinNames
+	if (DispatchExecuteInputToPreloadHelper(PinName))
+	{
+		return;
+	}
+
 	Super::ExecuteInput(PinName);
 
 	if (UActorComponent* ResolvedComp = TryResolveComponent())
@@ -194,6 +172,395 @@ void UFlowNode_ExecuteComponent::ExecuteInput(const FName& PinName)
 		LogError(FString::Printf(TEXT("Could not ExecuteInput %s, because the component was missing or could not be resolved."), *PinName.ToString()));
 	}
 }
+
+EFlowPreloadResult UFlowNode_ExecuteComponent::PreloadContent()
+{
+	if (UActorComponent* ResolvedComp = TryResolveComponent())
+	{
+		if (IFlowPreloadableInterface* PreloadableComponent = Cast<IFlowPreloadableInterface>(ResolvedComp))
+		{
+			FLOW_ASSERT_ENUM_MAX(EFlowPreloadResult, 2);
+
+			const EFlowPreloadResult PreloadableComponentResult = PreloadableComponent->PreloadContent();
+
+			// TODO (gtaylor) Consider adding a mechanism for components to do an async preload.
+			// Components have no back-reference to this node and cannot call NotifyPreloadComplete().
+			// Async (PreloadInProgress) component preloads are therefore unsupported (For Now(tm)):
+			// if a component returns PreloadInProgress the PendingPreloadCount would never reach zero.
+			ensureAlwaysMsgf(PreloadableComponentResult == EFlowPreloadResult::Completed,
+				TEXT("Component '%s' returned PreloadInProgress from PreloadContent(), but UFlowNode_ExecuteComponent has no mechanism to receive the async completion callback. Treating as Completed."),
+				*ResolvedComp->GetName());
+
+			return EFlowPreloadResult::Completed;
+		}
+	}
+
+	return EFlowPreloadResult::Completed;
+}
+
+void UFlowNode_ExecuteComponent::FlushContent()
+{
+	if (UActorComponent* ResolvedComp = TryResolveComponent())
+	{
+		if (IFlowPreloadableInterface* Preloadable = Cast<IFlowPreloadableInterface>(ResolvedComp))
+		{
+			Preloadable->FlushContent();
+		}
+	}
+}
+
+void UFlowNode_ExecuteComponent::UpdateNodeConfigText_Implementation()
+{
+#if WITH_EDITOR
+	FText ComponentNameText;
+
+	const bool bUseAdaptiveNodeTitles = GetDefault<UFlowSettings>()->bUseAdaptiveNodeTitles;
+	if (!bUseAdaptiveNodeTitles)
+	{
+		FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
+
+		switch (ComponentSource)
+		{
+		case EExecuteComponentSource::Undetermined:
+			break;
+
+		case EExecuteComponentSource::BindToExisting:
+			{
+				if (!ComponentRef.ComponentName.IsNone())
+				{
+					ComponentNameText = FText::FromName(ComponentRef.ComponentName);
+				}
+			}
+			break;
+
+		case EExecuteComponentSource::InjectFromTemplate:
+			{
+				if (IsValid(ComponentTemplate))
+				{
+					FString ComponentNameString = ComponentTemplate->GetName();
+					ComponentNameString.RemoveFromEnd(TEXT("_C"));
+
+					ComponentNameText = FText::FromString(ComponentNameString);
+				}
+			}
+			break;
+
+		case EExecuteComponentSource::InjectFromClass:
+			{
+				if (IsValid(ComponentClass))
+				{
+					FString ComponentClassString = ComponentClass->GetName();
+					ComponentClassString.RemoveFromEnd(TEXT("_C"));
+
+					ComponentNameText = FText::FromString(ComponentClassString);
+				}
+			}
+			break;
+
+		default: break;
+		}
+	}
+
+	SetNodeConfigText(ComponentNameText);
+#endif // WITH_EDITOR
+}
+
+void UFlowNode_ExecuteComponent::GatherDataPinValueOwnerCollection(FFlowDataPinValueOwnerCollection& ValueOwnerCollection) const
+{
+	Super::GatherDataPinValueOwnerCollection(ValueOwnerCollection);
+
+	// Can also source properties from the resolved component (runtime) or expected component (in-editor)
+
+	// TODO (gtaylor) Eliminate this const_cast (ie, need rework GetResolvedOrExpectedComponent to have a mutable version)
+	UActorComponent* ResolvedComp = const_cast<UActorComponent*>(GetResolvedOrExpectedComponent());
+	IFlowDataPinValueOwnerInterface* ValueOwnerInterface = Cast<IFlowDataPinValueOwnerInterface>(ResolvedComp);
+	if (IsValid(ResolvedComp) && ValueOwnerInterface)
+	{
+		ValueOwnerCollection.AddValueOwner(*ValueOwnerInterface);
+	}
+}
+
+#if WITH_EDITOR
+TArray<FFlowPin> UFlowNode_ExecuteComponent::GetContextInputs() const
+{
+	TArray<FFlowPin> ContextInputs;
+	const UActorComponent* ResolvedComp = GetResolvedComponent();
+	
+	if (!IsValid(ResolvedComp))
+	{
+		// If we don't have a Resolved Component object yet, try to find the expected component object. For
+		// injected components this will return the CDO 
+		ResolvedComp = TryGetExpectedComponent();
+	}
+
+	// NOTE: we have to call GetClass on the Resolved Component; not StaticClass(). This makes it so we can handle classes that only implement the
+	// interface in Blueprints. 
+	if (ResolvedComp && ResolvedComp->GetClass()->ImplementsInterface(UFlowContextPinSupplierInterface::StaticClass()))
+	{
+		if (const IFlowContextPinSupplierInterface* CompAsStaticInterface = Cast<IFlowContextPinSupplierInterface>(ResolvedComp))
+		{
+			// The native (static) class implements the interface, so we call it directly (default implementation provided by the interface will call the K2 BP version of it).
+			// Ee assume that the implementor of the interface is responsible for invoking Execute_K2_GetContextInputs in their overrides of GetContextInputs()
+			ContextInputs = CompAsStaticInterface->GetContextInputs();
+		}
+		else
+		{
+			// Only the BP class implements the interface, so we call it here. 
+			ContextInputs = IFlowContextPinSupplierInterface::Execute_K2_GetContextInputs(ResolvedComp);			
+		}
+	}
+
+	if (ContextInputs.IsEmpty())
+	{
+		// Add the default input if none are desired by the component
+		ContextInputs.Add(UFlowNode::DefaultInputPin);
+	}
+
+	ContextInputs.Append(Super::GetContextInputs());
+
+	return ContextInputs;
+}
+
+TArray<FFlowPin> UFlowNode_ExecuteComponent::GetContextOutputs() const
+{
+	TArray<FFlowPin> ContextOutputs;
+	const UActorComponent* ResolvedComp = GetResolvedComponent();
+
+	if (!IsValid(ResolvedComp))
+	{
+		// If we don't have a Resolved Component object yet, try to find the expected component object. For
+		// injected components this will return the CDO 
+		ResolvedComp = TryGetExpectedComponent();
+	}
+
+	// NOTE: we have to call GetClass on the Resolved Component; not StaticClass(). This makes it so we can handle classes that only implement the
+	// interface in Blueprints. 
+	if (ResolvedComp && ResolvedComp->GetClass()->ImplementsInterface(UFlowContextPinSupplierInterface::StaticClass()))
+	{
+		if (const IFlowContextPinSupplierInterface* CompAsStaticInterface = Cast<IFlowContextPinSupplierInterface>(ResolvedComp))
+		{
+			// The native (static) class implements the interface, so we call it directly.
+			// Default implementation provided by the interface will call the K2 BP version of it.
+			// We assume that the implementor of the interface is responsible for invoking K2_GetContextOutputs in their overrides of GetContextOutputs().
+			ContextOutputs = CompAsStaticInterface->GetContextOutputs();
+		}
+		else
+		{
+			// Only the BP class implements the interface, so we call it here. 
+			ContextOutputs = IFlowContextPinSupplierInterface::Execute_K2_GetContextOutputs(ResolvedComp);
+		}
+	}
+
+	if (ContextOutputs.IsEmpty())
+	{
+		// Add the default output if none are desired by the component
+		ContextOutputs.Add(UFlowNode::DefaultOutputPin);
+	}
+
+	ContextOutputs.Append(Super::GetContextOutputs());
+
+	return ContextOutputs;
+}
+
+void UFlowNode_ExecuteComponent::PostLoad()
+{
+	Super::PostLoad();
+
+	RefreshComponentSource();
+}
+
+void UFlowNode_ExecuteComponent::PostEditChangeProperty(struct FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+
+	const FName PropertyName = PropertyChangedEvent.Property->GetFName();
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(FFlowActorOwnerComponentRef, ComponentName) ||
+		PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode_ExecuteComponent, ComponentTemplate) ||
+		PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode_ExecuteComponent, ComponentClass))
+	{
+		RefreshComponentSource();
+
+		RefreshPins();
+	}
+}
+
+FText UFlowNode_ExecuteComponent::K2_GetNodeTitle_Implementation() const
+{
+	if (GetDefault<UFlowSettings>()->bUseAdaptiveNodeTitles)
+	{
+		FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
+
+		switch (ComponentSource)
+		{
+		case EExecuteComponentSource::Undetermined:
+			break;
+
+		case EExecuteComponentSource::BindToExisting:
+			{
+				if (!ComponentRef.ComponentName.IsNone())
+				{
+					const FText ComponentNameText = FText::FromName(ComponentRef.ComponentName);
+
+					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
+				}
+			}
+			break;
+
+		case EExecuteComponentSource::InjectFromTemplate:
+			{
+				if (IsValid(ComponentTemplate))
+				{
+					FString ComponentNameString = ComponentTemplate->GetName();
+					ComponentNameString.RemoveFromEnd(TEXT("_C"));
+					const FText ComponentNameText = FText::FromString(ComponentNameString);
+
+					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
+				}
+			}
+			break;
+
+		case EExecuteComponentSource::InjectFromClass:
+			{
+				if (IsValid(ComponentClass))
+				{
+					FString ComponentClassString = ComponentClass->GetName();
+					ComponentClassString.RemoveFromEnd(TEXT("_C"));
+					const FText ComponentNameText = FText::FromString(ComponentClassString);
+
+					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
+				}
+			}
+			break;
+
+		default: break;
+		}
+	}
+
+	return Super::K2_GetNodeTitle_Implementation();
+}
+
+EDataValidationResult UFlowNode_ExecuteComponent::ValidateNode()
+{
+	const EDataValidationResult SuperResult = Super::ValidateNode();
+
+	EDataValidationResult FinalResult = CombineDataValidationResults(SuperResult, EDataValidationResult::Valid);
+
+	if (IsValid(ComponentTemplate) || IsValid(ComponentClass))
+	{
+		return FinalResult;
+	}
+
+	const bool bHasComponent = ComponentRef.IsConfigured();
+	if (!bHasComponent)
+	{
+		ValidationLog.Error<UFlowNode>(TEXT("ExecuteComponent requires a valid component reference"), this);
+
+		return EDataValidationResult::Invalid;
+	}
+
+	const TSubclassOf<AActor> ExpectedActorOwnerClass = TryGetExpectedActorOwnerClass();
+	if (!IsValid(ExpectedActorOwnerClass))
+	{
+		ValidationLog.Error<UFlowNode>(TEXT("Invalid or null Expected Actor Owner Class for this Flow Asset"), this);
+
+		return EDataValidationResult::Invalid;
+	}
+
+	{
+		// Check if the component can be found on the expected owner
+		const UActorComponent* ExpectedComponent = TryGetExpectedComponent();
+		if (!IsValid(ExpectedComponent))
+		{
+			ValidationLog.Error<UFlowNode>(TEXT("Could not resolve component for flow actor owner"), this);
+
+			return EDataValidationResult::Invalid;
+		}
+
+		// Check that the component implements the expected interfaces
+		if (!ExpectedComponent->Implements<UFlowExternalExecutableInterface>())
+		{
+			ValidationLog.Error<UFlowNode>(TEXT("Expected component to implement IFlowExternalExecutableInterface"), this);
+
+			return EDataValidationResult::Invalid;
+		}
+
+		if (!ExpectedComponent->Implements<UFlowCoreExecutableInterface>())
+		{
+			ValidationLog.Error<UFlowNode>(TEXT("Expected component to implement IFlowCoreExecutableInterface"), this);
+
+			return EDataValidationResult::Invalid;
+		}
+	}
+
+	return FinalResult;
+}
+
+FString UFlowNode_ExecuteComponent::GetStatusString() const
+{
+	if (GetActivationState() != EFlowNodeState::NeverActivated)
+	{
+		return UEnum::GetDisplayValueAsText(GetActivationState()).ToString();
+	}
+
+	return Super::GetStatusString();
+}
+
+void UFlowNode_ExecuteComponent::RefreshPins() const
+{
+	OnReconstructionRequested.ExecuteIfBound();
+}
+
+const UActorComponent* UFlowNode_ExecuteComponent::TryGetExpectedComponent() const
+{
+	const TSubclassOf<AActor> ExpectedOwnerClass = TryGetExpectedActorOwnerClass();
+
+	FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
+
+	switch (ComponentSource)
+	{
+	case EExecuteComponentSource::Undetermined:
+		{
+			return nullptr;
+		}
+	case EExecuteComponentSource::BindToExisting:
+		{
+			return AActor::GetActorClassDefaultComponentByName(ExpectedOwnerClass, ComponentRef.ComponentName);
+		}
+	case EExecuteComponentSource::InjectFromTemplate:
+		{
+			return ComponentTemplate;
+		}
+	case EExecuteComponentSource::InjectFromClass:
+		{
+			return IsValid(ComponentClass) ? ComponentClass->GetDefaultObject<UActorComponent>() : nullptr;
+		}
+
+	default:
+		return nullptr;
+	}
+}
+
+void UFlowNode_ExecuteComponent::RefreshComponentSource()
+{
+	if (ComponentRef.IsConfigured())
+	{
+		ComponentSource = EExecuteComponentSource::BindToExisting;
+	}
+	else if (ComponentTemplate != nullptr)
+	{
+		ComponentSource = EExecuteComponentSource::InjectFromTemplate;
+	}
+	else if (ComponentClass != nullptr)
+	{
+		ComponentSource = EExecuteComponentSource::InjectFromClass;
+	}
+	else
+	{
+		ComponentSource = EExecuteComponentSource::Undetermined;
+	}
+}
+
+#endif // WITH_EDITOR
 
 bool UFlowNode_ExecuteComponent::TryInjectComponent()
 {
@@ -282,6 +649,25 @@ bool UFlowNode_ExecuteComponent::TryInjectComponent()
 	return true;
 }
 
+const UActorComponent* UFlowNode_ExecuteComponent::GetResolvedOrExpectedComponent() const
+{
+	const UActorComponent* ResolvedComp = ComponentRef.GetResolvedComponent();
+	if (IsValid(ResolvedComp))
+	{
+		return ResolvedComp;
+	}
+
+#if WITH_EDITOR
+	const UActorComponent* ExpectedComp = TryGetExpectedComponent();
+	if (IsValid(ExpectedComp))
+	{
+		return ExpectedComp;
+	}
+#endif
+
+	return nullptr;
+}
+
 UActorComponent* UFlowNode_ExecuteComponent::TryResolveComponent()
 {
 	UActorComponent* ResolvedComp = ComponentRef.GetResolvedComponent();
@@ -306,283 +692,41 @@ UActorComponent* UFlowNode_ExecuteComponent::TryResolveComponent()
 	return ResolvedComp;
 }
 
-#if WITH_EDITOR
-const UActorComponent* UFlowNode_ExecuteComponent::TryGetExpectedComponent() const
+UActorComponent* UFlowNode_ExecuteComponent::GetResolvedComponent() const
 {
-	const TSubclassOf<AActor> ExpectedOwnerClass = TryGetExpectedActorOwnerClass();
-
-	FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
-
-	switch (ComponentSource)
+	// This version of the function assumes the component has already been resolved previously.
+	// (using TryResolveComponent)
+	UActorComponent* ResolvedComp = ComponentRef.GetResolvedComponent();
+	if (IsValid(ResolvedComp))
 	{
-	case EExecuteComponentSource::Undetermined:
-		{
-			return nullptr;
-		}
-	case EExecuteComponentSource::BindToExisting:
-		{
-			return AActor::GetActorClassDefaultComponentByName(ExpectedOwnerClass, ComponentRef.ComponentName);
-		}
-	case EExecuteComponentSource::InjectFromTemplate:
-		{
-			return ComponentTemplate;
-		}
-	case EExecuteComponentSource::InjectFromClass:
-		{
-			return IsValid(ComponentClass) ? ComponentClass->GetDefaultObject<UActorComponent>() : nullptr;
-		}
-
-	default:
-		return nullptr;
-	}
-}
-
-void UFlowNode_ExecuteComponent::PostLoad()
-{
-	Super::PostLoad();
-
-	RefreshComponentSource();
-}
-
-void UFlowNode_ExecuteComponent::PostEditChangeProperty(struct FPropertyChangedEvent& PropertyChangedEvent)
-{
-	Super::PostEditChangeProperty(PropertyChangedEvent);
-
-	const FName PropertyName = PropertyChangedEvent.Property->GetFName();
-	if (PropertyName == GET_MEMBER_NAME_CHECKED(FFlowActorOwnerComponentRef, ComponentName) ||
-		PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode_ExecuteComponent, ComponentTemplate) ||
-		PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode_ExecuteComponent, ComponentClass))
-	{
-		RefreshComponentSource();
-
-		RefreshPins();
-	}
-}
-
-void UFlowNode_ExecuteComponent::RefreshComponentSource()
-{
-	if (ComponentRef.IsConfigured())
-	{
-		ComponentSource = EExecuteComponentSource::BindToExisting;
-	}
-	else if (ComponentTemplate != nullptr)
-	{
-		ComponentSource = EExecuteComponentSource::InjectFromTemplate;
-	}
-	else if (ComponentClass != nullptr)
-	{
-		ComponentSource = EExecuteComponentSource::InjectFromClass;
-	}
-	else
-	{
-		ComponentSource = EExecuteComponentSource::Undetermined;
-	}
-}
-
-void UFlowNode_ExecuteComponent::RefreshPins()
-{
-	bool bChangedPins = false;
-
-	const UActorComponent* ExpectedComponent = TryGetExpectedComponent();
-	if (const IFlowContextPinSupplierInterface* ContextPinSupplierInterface = Cast<IFlowContextPinSupplierInterface>(ExpectedComponent))
-	{
-		const TArray<FFlowPin> NewInputPins = ContextPinSupplierInterface->GetContextInputs();
-		bChangedPins = RebuildPinArray(NewInputPins, InputPins, DefaultInputPin) || bChangedPins;
-
-		const TArray<FFlowPin> NewOutputPins = ContextPinSupplierInterface->GetContextOutputs();
-		bChangedPins = RebuildPinArray(NewOutputPins, OutputPins, DefaultOutputPin) || bChangedPins;
-	}
-	else
-	{
-		bChangedPins = RebuildPinArray(TArray<FName>(&DefaultInputPin.PinName, 1), InputPins, DefaultInputPin) || bChangedPins;
-		bChangedPins = RebuildPinArray(TArray<FName>(&DefaultOutputPin.PinName, 1), OutputPins, DefaultOutputPin) || bChangedPins;
-	}
-
-	if (bChangedPins)
-	{
-		OnReconstructionRequested.ExecuteIfBound();
-	}
-}
-
-EDataValidationResult UFlowNode_ExecuteComponent::ValidateNode()
-{
-	const bool bHasComponent = ComponentRef.IsConfigured();
-	if (!bHasComponent)
-	{
-		ValidationLog.Error<UFlowNode>(TEXT("ExectuteComponent requires a valid Compoennt reference"), this);
-
-		return EDataValidationResult::Invalid;
-	}
-
-	const TSubclassOf<AActor> ExpectedActorOwnerClass = TryGetExpectedActorOwnerClass();
-	if (!IsValid(ExpectedActorOwnerClass))
-	{
-		ValidationLog.Error<UFlowNode>(TEXT("Invalid or null Expected Actor Owner Class for this Flow Asset"), this);
-
-		return EDataValidationResult::Invalid;
-	}
-
-	{
-		// Check if the component can be found on the expected owner
-		const UActorComponent* ExpectedComponent = TryGetExpectedComponent();
-		if (!IsValid(ExpectedComponent))
-		{
-			ValidationLog.Error<UFlowNode>(TEXT("Could not resolve component for flow actor owner"), this);
-
-			return EDataValidationResult::Invalid;
-		}
-
-		// Check that the component implements the expected interfaces
-		if (!Cast<IFlowExternalExecutableInterface>(ExpectedComponent))
-		{
-			ValidationLog.Error<UFlowNode>(TEXT("Expected component to implement IFlowExternalExecutableInterface"), this);
-
-			return EDataValidationResult::Invalid;
-		}
-
-		if (!Cast<IFlowCoreExecutableInterface>(ExpectedComponent))
-		{
-			ValidationLog.Error<UFlowNode>(TEXT("Expected component to implement IFlowCoreExecutableInterface"), this);
-
-			return EDataValidationResult::Invalid;
-		}
-	}
-
-	return EDataValidationResult::Valid;
-}
-
-FString UFlowNode_ExecuteComponent::GetStatusString() const
-{
-	if (ActivationState != EFlowNodeState::NeverActivated)
-	{
-		return UEnum::GetDisplayValueAsText(ActivationState).ToString();
-	}
-
-	return Super::GetStatusString();
-}
-
-TSubclassOf<AActor> UFlowNode_ExecuteComponent::TryGetExpectedActorOwnerClass() const
-{
-	const UFlowAsset* FlowAsset = GetFlowAsset();
-	if (IsValid(FlowAsset))
-	{
-		return FlowAsset->GetExpectedOwnerClass();
+		return ResolvedComp;
 	}
 
 	return nullptr;
 }
 
-FText UFlowNode_ExecuteComponent::GetNodeTitle() const
-{
-	if (UFlowSettings::Get()->bUseAdaptiveNodeTitles)
-	{
-		FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
-
-		switch (ComponentSource)
-		{
-		case EExecuteComponentSource::Undetermined:
-			break;
-
-		case EExecuteComponentSource::BindToExisting:
-			{
-				if (!ComponentRef.ComponentName.IsNone())
-				{
-					const FText ComponentNameText = FText::FromName(ComponentRef.ComponentName);
-
-					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
-				}
-			}
-			break;
-
-		case EExecuteComponentSource::InjectFromTemplate:
-			{
-				if (IsValid(ComponentTemplate))
-				{
-					FString ComponentNameString = ComponentTemplate->GetName();
-					ComponentNameString.RemoveFromEnd(TEXT("_C"));
-					const FText ComponentNameText = FText::FromString(ComponentNameString);
-
-					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
-				}
-			}
-			break;
-
-		case EExecuteComponentSource::InjectFromClass:
-			{
-				if (IsValid(ComponentClass))
-				{
-					FString ComponentClassString = ComponentClass->GetName();
-					ComponentClassString.RemoveFromEnd(TEXT("_C"));
-					const FText ComponentNameText = FText::FromString(ComponentClassString);
-
-					return FText::Format(LOCTEXT("ExecuteComponent", "Execute {0}"), {ComponentNameText});
-				}
-			}
-			break;
-
-		default: break;
-		}
-	}
-
-	return Super::GetNodeTitle();
-}
-
-#endif // WITH_EDITOR
-
-void UFlowNode_ExecuteComponent::UpdateNodeConfigText_Implementation()
-{
 #if WITH_EDITOR
-	FText ComponentNameText;
-
-	const bool bUseAdaptiveNodeTitles = UFlowSettings::Get()->bUseAdaptiveNodeTitles;
-	if (!bUseAdaptiveNodeTitles)
+TSubclassOf<AActor> UFlowNode_ExecuteComponent::TryGetExpectedActorOwnerClass() const
+{
+	const UFlowAsset* FlowAsset = GetFlowAsset();
+	if (IsValid(FlowAsset))
 	{
-		FLOW_ASSERT_ENUM_MAX(EExecuteComponentSource, 4);
-
-		switch (ComponentSource)
-		{
-		case EExecuteComponentSource::Undetermined:
-			break;
-
-		case EExecuteComponentSource::BindToExisting:
-			{
-				if (!ComponentRef.ComponentName.IsNone())
-				{
-					ComponentNameText = FText::FromName(ComponentRef.ComponentName);
-				}
-			}
-			break;
-
-		case EExecuteComponentSource::InjectFromTemplate:
-			{
-				if (IsValid(ComponentTemplate))
-				{
-					FString ComponentNameString = ComponentTemplate->GetName();
-					ComponentNameString.RemoveFromEnd(TEXT("_C"));
-
-					ComponentNameText = FText::FromString(ComponentNameString);
-				}
-			}
-			break;
-
-		case EExecuteComponentSource::InjectFromClass:
-			{
-				if (IsValid(ComponentClass))
-				{
-					FString ComponentClassString = ComponentClass->GetName();
-					ComponentClassString.RemoveFromEnd(TEXT("_C"));
-
-					ComponentNameText = FText::FromString(ComponentClassString);
-				}
-			}
-			break;
-
-		default: break;
-		}
+		return FlowAsset->GetExpectedOwnerClass().LoadSynchronous();
 	}
 
-	SetNodeConfigText(ComponentNameText);
-#endif // WITH_EDITOR
+	return nullptr;
 }
+#endif // WITH_EDITOR
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_EDITOR
+const FFlowAgentDoc& UFlowNode_ExecuteComponent::GetAgentDoc() const
+{
+	static const FFlowAgentDoc Doc = MakeAgentDoc(
+		/*Guidance*/ TEXT("Set exactly one of ComponentRef (bind to an existing component), ComponentTemplate (inject from template) or ComponentClass (inject by class) - the node derives its component source from whichever is set. The component must implement IFlowCoreExecutableInterface or IFlowExternalExecutableInterface, or nothing will run."),
+		/*Tags*/     { TEXT("actor"), TEXT("component"), TEXT("subgraph") },
+		/*Articles*/ {  });
+	return Doc;
+}
+#endif

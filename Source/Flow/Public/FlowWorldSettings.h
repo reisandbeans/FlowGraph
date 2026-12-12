@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "GameFramework/WorldSettings.h"
@@ -20,5 +19,7 @@ private:
 	TObjectPtr<UFlowComponent> FlowComponent;
 
 public:
+	virtual void PreInitializeComponents() override;
+
 	UFlowComponent* GetFlowComponent() const { return FlowComponent; }
 };

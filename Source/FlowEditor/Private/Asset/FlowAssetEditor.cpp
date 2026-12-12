@@ -1,31 +1,36 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Asset/FlowAssetEditor.h"
 
 #include "FlowEditorCommands.h"
-#include "FlowEditorLogChannels.h"
 
 #include "Asset/FlowAssetEditorContext.h"
+#include "Asset/FlowDebugEditorSubsystem.h"
 #include "Asset/FlowAssetToolbar.h"
 #include "Asset/FlowMessageLogListing.h"
+#include "Details/AddOns/FlowNodeAddOnCustomization.h"
 #include "Graph/FlowGraphEditor.h"
+#include "Graph/FlowGraphEditorSettings.h"
+#include "Graph/FlowGraphEditorLayout.h"
+#include "Graph/Nodes/FlowGraphNode.h"
 #include "Graph/FlowGraphSchema.h"
 #include "Graph/Widgets/SFlowPalette.h"
 
+#include "AddOns/FlowNodeAddOn.h"
 #include "FlowAsset.h"
 
 #include "EdGraph/EdGraphNode.h"
 #include "Editor.h"
+#include "Engine/Engine.h"
 #include "EditorClassUtils.h"
 #include "GraphEditor.h"
 #include "IDetailsView.h"
 #include "IMessageLogListing.h"
 #include "Kismet2/DebuggerCommands.h"
 #include "MessageLogModule.h"
-#include "Misc/UObjectToken.h"
 #include "Modules/ModuleManager.h"
+#include "ObjectEditorUtils.h"
 #include "PropertyEditorModule.h"
-#include "FlowEditorModule.h"
+#include "ScopedTransaction.h"
 #include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
 
@@ -44,13 +49,13 @@ const FName FFlowAssetEditor::RuntimeLogTab(TEXT("RuntimeLog"));
 const FName FFlowAssetEditor::SearchTab(TEXT("Search"));
 const FName FFlowAssetEditor::ValidationLogTab(TEXT("ValidationLog"));
 
-FFlowAssetEditor::FFlowAssetEditor()
-	: FlowAsset(nullptr)
-{
-}
-
 FFlowAssetEditor::~FFlowAssetEditor()
 {
+	if (FlowGraphEditorSettingsChangedHandle.IsValid())
+	{
+		UFlowGraphEditorSettings::OnSettingsChanged().Remove(FlowGraphEditorSettingsChangedHandle);
+	}
+
 	GEditor->UnregisterForUndo(this);
 }
 
@@ -105,37 +110,39 @@ void FFlowAssetEditor::RegisterTabSpawners(const TSharedRef<class FTabManager>& 
 	WorkspaceMenuCategory = InTabManager->AddLocalWorkspaceMenuCategory(LOCTEXT("WorkspaceMenu_FlowAssetEditor", "Flow Editor"));
 	const auto WorkspaceMenuCategoryRef = WorkspaceMenuCategory.ToSharedRef();
 
+	DetailsView->SetHostTabManager(InTabManager);
+
 	FAssetEditorToolkit::RegisterTabSpawners(InTabManager);
 
 	InTabManager->RegisterTabSpawner(DetailsTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_Details))
-				.SetDisplayName(LOCTEXT("DetailsTab", "Details"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "LevelEditor.Tabs.Details"));
+	            .SetDisplayName(LOCTEXT("DetailsTab", "Details"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "LevelEditor.Tabs.Details"));
 
 	InTabManager->RegisterTabSpawner(GraphTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_Graph))
-				.SetDisplayName(LOCTEXT("GraphTab", "Graph"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "GraphEditor.EventGraph_16x"));
+	            .SetDisplayName(LOCTEXT("GraphTab", "Graph"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "GraphEditor.EventGraph_16x"));
 
 	InTabManager->RegisterTabSpawner(PaletteTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_Palette))
-				.SetDisplayName(LOCTEXT("PaletteTab", "Palette"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.Palette"));
+	            .SetDisplayName(LOCTEXT("PaletteTab", "Palette"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.Palette"));
 
 	InTabManager->RegisterTabSpawner(RuntimeLogTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_RuntimeLog))
-				.SetDisplayName(LOCTEXT("RuntimeLog", "Runtime Log"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.CompilerResults"));
-	
+	            .SetDisplayName(LOCTEXT("RuntimeLog", "Runtime Log"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.CompilerResults"));
+
 	InTabManager->RegisterTabSpawner(SearchTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_Search))
-				.SetDisplayName(LOCTEXT("SearchTab", "Search"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.FindResults"));
-	
+	            .SetDisplayName(LOCTEXT("SearchTab", "Search"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.FindResults"));
+
 	InTabManager->RegisterTabSpawner(ValidationLogTab, FOnSpawnTab::CreateSP(this, &FFlowAssetEditor::SpawnTab_ValidationLog))
-				.SetDisplayName(LOCTEXT("ValidationLog", "Validation Log"))
-				.SetGroup(WorkspaceMenuCategoryRef)
-				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Debug"));
+	            .SetDisplayName(LOCTEXT("ValidationLog", "Validation Log"))
+	            .SetGroup(WorkspaceMenuCategoryRef)
+	            .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Debug"));
 }
 
 void FFlowAssetEditor::UnregisterTabSpawners(const TSharedRef<class FTabManager>& InTabManager)
@@ -184,27 +191,30 @@ void FFlowAssetEditor::PostRegenerateMenusAndToolbars()
 
 void FFlowAssetEditor::SaveAsset_Execute()
 {
-	DoPresaveAssetUpdate();
+	DoPreSaveAssetUpdate();
 
 	FAssetEditorToolkit::SaveAsset_Execute();
 }
+
 void FFlowAssetEditor::SaveAssetAs_Execute()
 {
-	DoPresaveAssetUpdate();
+	DoPreSaveAssetUpdate();
 
 	FAssetEditorToolkit::SaveAssetAs_Execute();
 }
 
-void FFlowAssetEditor::DoPresaveAssetUpdate()
+void FFlowAssetEditor::OnAssetsSaved(const TArray<UObject*>& SavedObjects)
 {
-	if (IsValid(FlowAsset))
-	{
-		UFlowGraph* FlowGraph = Cast<UFlowGraph>(FlowAsset->GetGraph());
-		if (IsValid(FlowGraph))
-		{
-			FlowGraph->OnSave();
-		}
-	}
+	FAssetEditorToolkit::OnAssetsSaved(SavedObjects);
+
+	TryValidateOnAssetSave(SavedObjects);
+}
+
+void FFlowAssetEditor::OnAssetsSavedAs(const TArray<UObject*>& SavedObjects)
+{
+	FAssetEditorToolkit::OnAssetsSavedAs(SavedObjects);
+
+	TryValidateOnAssetSave(SavedObjects);
 }
 
 bool FFlowAssetEditor::IsTabFocused(const FTabId& TabId) const
@@ -291,6 +301,18 @@ TSharedRef<SDockTab> FFlowAssetEditor::SpawnTab_ValidationLog(const FSpawnTabArg
 		];
 }
 
+void FFlowAssetEditor::DoPreSaveAssetUpdate() const
+{
+	if (IsValid(FlowAsset))
+	{
+		UFlowGraph* FlowGraph = Cast<UFlowGraph>(FlowAsset->GetGraph());
+		if (IsValid(FlowGraph))
+		{
+			FlowGraph->OnSave();
+		}
+	}
+}
+
 void FFlowAssetEditor::InitFlowAssetEditor(const EToolkitMode::Type Mode, const TSharedPtr<class IToolkitHost>& InitToolkitHost, UObject* ObjectToEdit)
 {
 	FlowAsset = CastChecked<UFlowAsset>(ObjectToEdit);
@@ -307,7 +329,11 @@ void FFlowAssetEditor::InitFlowAssetEditor(const EToolkitMode::Type Mode, const 
 	GEditor->RegisterForUndo(this);
 
 	UFlowGraphSchema::SubscribeToAssetChanges();
+
 	FlowAsset->OnDetailsRefreshRequested.BindThreadSafeSP(this, &FFlowAssetEditor::RefreshDetails);
+	FlowGraphEditorSettingsChangedHandle = UFlowGraphEditorSettings::OnSettingsChanged().AddRaw(this, &FFlowAssetEditor::RefreshDetails);
+
+	bCanEditInPIE = FlowAsset->CanEditInPIE();
 
 	BindToolbarCommands();
 	CreateToolbar();
@@ -318,57 +344,55 @@ void FFlowAssetEditor::InitFlowAssetEditor(const EToolkitMode::Type Mode, const 
 		->AddArea
 		(
 			FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
-										->Split
-										(
-											FTabManager::NewStack()
-											->SetSizeCoefficient(0.225f)
-											->AddTab(DetailsTab, ETabState::OpenedTab)
-										)
-										->Split
-										(
-											FTabManager::NewSplitter()
-											->SetSizeCoefficient(0.65f)
-											->SetOrientation(Orient_Vertical)
-											->Split
-											(
-												FTabManager::NewStack()
-												->SetSizeCoefficient(0.8f)
-												->SetHideTabWell(true)
-												->AddTab(GraphTab, ETabState::OpenedTab)
-											)
-											->Split
-											(
-												FTabManager::NewStack()
-												->SetSizeCoefficient(0.15f)
-												->AddTab(RuntimeLogTab, ETabState::ClosedTab)
-											)
-											->Split
-											(
-												FTabManager::NewStack()
-												->SetSizeCoefficient(0.15f)
-												->AddTab(SearchTab, ETabState::ClosedTab)
-											)
-											->Split
-											(
-												FTabManager::NewStack()
-												->SetSizeCoefficient(0.15f)
-												->AddTab(ValidationLogTab, ETabState::ClosedTab)
-											)
-										)
-										->Split
-										(
-											FTabManager::NewStack()
-											->SetSizeCoefficient(0.125f)
-											->AddTab(PaletteTab, ETabState::OpenedTab)
-										)
+			                             ->Split
+			                             (
+				                             FTabManager::NewStack()
+				                             ->SetSizeCoefficient(0.225f)
+				                             ->AddTab(DetailsTab, ETabState::OpenedTab)
+			                             )
+			                             ->Split
+			                             (
+				                             FTabManager::NewSplitter()
+				                             ->SetSizeCoefficient(0.65f)
+				                             ->SetOrientation(Orient_Vertical)
+				                             ->Split
+				                             (
+					                             FTabManager::NewStack()
+					                             ->SetSizeCoefficient(0.8f)
+					                             ->SetHideTabWell(true)
+					                             ->AddTab(GraphTab, ETabState::OpenedTab)
+				                             )
+				                             ->Split
+				                             (
+					                             FTabManager::NewStack()
+					                             ->SetSizeCoefficient(0.15f)
+					                             ->AddTab(RuntimeLogTab, ETabState::ClosedTab)
+				                             )
+				                             ->Split
+				                             (
+					                             FTabManager::NewStack()
+					                             ->SetSizeCoefficient(0.15f)
+					                             ->AddTab(SearchTab, ETabState::ClosedTab)
+				                             )
+				                             ->Split
+				                             (
+					                             FTabManager::NewStack()
+					                             ->SetSizeCoefficient(0.15f)
+					                             ->AddTab(ValidationLogTab, ETabState::ClosedTab)
+				                             )
+			                             )
+			                             ->Split
+			                             (
+				                             FTabManager::NewStack()
+				                             ->SetSizeCoefficient(0.125f)
+				                             ->AddTab(PaletteTab, ETabState::OpenedTab)
+			                             )
 		);
 
 	constexpr bool bCreateDefaultStandaloneMenu = true;
 	constexpr bool bCreateDefaultToolbar = true;
 	InitAssetEditor(Mode, InitToolkitHost, TEXT("FlowEditorApp"), StandaloneDefaultLayout, bCreateDefaultStandaloneMenu, bCreateDefaultToolbar, ObjectToEdit, false);
 
-	InitalizeExtenders();
-	
 	RegenerateMenusAndToolbars();
 }
 
@@ -395,45 +419,44 @@ void FFlowAssetEditor::BindToolbarCommands()
 	FFlowToolbarCommands::Register();
 	const FFlowToolbarCommands& ToolbarCommands = FFlowToolbarCommands::Get();
 
-	// Editing
+	// Flow Asset
+	ToolkitCommands->MapAction(ToolbarCommands.AssetDefaults,
+	                           FExecuteAction::CreateSP(this, &FFlowAssetEditor::ShowAssetDefaults),
+	                           FCanExecuteAction());
+
+	// Automation
 	ToolkitCommands->MapAction(ToolbarCommands.RefreshAsset,
-								FExecuteAction::CreateSP(this, &FFlowAssetEditor::RefreshAsset),
-								FCanExecuteAction::CreateStatic(&FFlowAssetEditor::CanEdit));
+	                           FExecuteAction::CreateSP(this, &FFlowAssetEditor::RefreshAsset),
+	                           FCanExecuteAction::CreateSP(this, &FFlowAssetEditor::CanEdit));
 
 	ToolkitCommands->MapAction(ToolbarCommands.ValidateAsset,
-								FExecuteAction::CreateSP(this, &FFlowAssetEditor::ValidateAsset_Internal),
-								FCanExecuteAction());
-	
-	ToolkitCommands->MapAction(ToolbarCommands.SearchInAsset,
-								FExecuteAction::CreateSP(this, &FFlowAssetEditor::SearchInAsset),
-								FCanExecuteAction());
+	                           FExecuteAction::CreateSP(this, &FFlowAssetEditor::ValidateAsset_Internal),
+	                           FCanExecuteAction());
 
-	ToolkitCommands->MapAction(ToolbarCommands.EditAssetDefaults,
-								FExecuteAction::CreateSP(this, &FFlowAssetEditor::EditAssetDefaults_Clicked),
-								FCanExecuteAction());
+	ToolkitCommands->MapAction(ToolbarCommands.AutoFormatGraph,
+	                           FExecuteAction::CreateSP(this, &FFlowAssetEditor::AutoFormatGraph),
+	                           FCanExecuteAction::CreateSP(this, &FFlowAssetEditor::CanEdit));
+
+	// View
+	ToolkitCommands->MapAction(ToolbarCommands.SearchInAsset,
+	                           FExecuteAction::CreateSP(this, &FFlowAssetEditor::SearchInAsset),
+	                           FCanExecuteAction());
+
+	// Debugger
+	ToolkitCommands->MapAction(ToolbarCommands.ContinueFlowExecution,
+	                           FExecuteAction::CreateStatic(&FFlowAssetEditor::ContinueFlowExecution),
+	                           FCanExecuteAction::CreateStatic(&FFlowAssetEditor::IsFlowExecutionHalted),
+	                           FIsActionChecked(),
+	                           FIsActionButtonVisible::CreateStatic(&FFlowAssetEditor::IsFlowExecutionHalted));
+
+	ToolkitCommands->MapAction(ToolbarCommands.StopFlowExecution,
+	                           FExecuteAction::CreateStatic(&FFlowAssetEditor::StopFlowExecution),
+	                           FCanExecuteAction::CreateStatic(&FFlowAssetEditor::IsFlowExecutionHalted),
+	                           FIsActionChecked(),
+	                           FIsActionButtonVisible::CreateStatic(&FFlowAssetEditor::IsFlowExecutionHalted));
 
 	// Engine's Play commands
 	ToolkitCommands->Append(FPlayWorldCommands::GlobalPlayWorldActions.ToSharedRef());
-
-	// Debugging
-	ToolkitCommands->MapAction(ToolbarCommands.GoToParentInstance,
-								FExecuteAction::CreateSP(this, &FFlowAssetEditor::GoToParentInstance),
-								FCanExecuteAction::CreateSP(this, &FFlowAssetEditor::CanGoToParentInstance),
-								FIsActionChecked(),
-								FIsActionButtonVisible::CreateSP(this, &FFlowAssetEditor::CanGoToParentInstance));
-}
-
-void FFlowAssetEditor::InitalizeExtenders()
-{
-	FFlowEditorModule* FlowEditorModule = &FModuleManager::LoadModuleChecked<FFlowEditorModule>("FlowEditor");
-	AddMenuExtender(FlowEditorModule->GetMenuExtensibilityManager()->GetAllExtenders(GetToolkitCommands(), GetEditingObjects()));
-	AddToolbarExtender(FlowEditorModule->GetToolBarExtensibilityManager()->GetAllExtenders(GetToolkitCommands(), GetEditingObjects()));
-}
-
-void FFlowAssetEditor::RefreshAsset()
-{
-	// attempt to refresh graph, fix common issues automatically
-	CastChecked<UFlowGraph>(FlowAsset->GetGraph())->RefreshGraph();
 }
 
 void FFlowAssetEditor::RefreshDetails()
@@ -442,6 +465,37 @@ void FFlowAssetEditor::RefreshDetails()
 	{
 		DetailsView->ForceRefresh();
 	}
+}
+
+void FFlowAssetEditor::ShowAssetDefaults() const
+{
+	DetailsView->SetObject(FlowAsset);
+}
+
+void FFlowAssetEditor::RefreshAsset()
+{
+	// attempt to refresh graph, fix common issues automatically
+	CastChecked<UFlowGraph>(FlowAsset->GetGraph())->RefreshGraph();
+}
+
+void FFlowAssetEditor::TryValidateOnAssetSave(const TArray<UObject*>& SavedObjects) const
+{
+	for (UObject* SavedObject : SavedObjects)
+	{
+		const UFlowAsset* SavedFlowAsset = Cast<UFlowAsset>(SavedObject);
+		if (SavedFlowAsset && SavedFlowAsset->ShouldValidateOnSave())
+		{
+			if (FFlowAssetEditor* FlowEditor = static_cast<FFlowAssetEditor*>(GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->FindEditorForAsset(SavedObject, false)))
+			{
+				FlowEditor->ValidateAsset_Internal();
+			}
+		}
+	}
+}
+
+void FFlowAssetEditor::ValidateAsset(FFlowMessageLog& MessageLog)
+{
+	FlowAsset->ValidateAsset(MessageLog);
 }
 
 void FFlowAssetEditor::ValidateAsset_Internal()
@@ -462,13 +516,52 @@ void FFlowAssetEditor::ValidateAsset_Internal()
 	FlowAsset->GetGraph()->NotifyGraphChanged();
 }
 
-void FFlowAssetEditor::ValidateAsset(FFlowMessageLog& MessageLog)
+void FFlowAssetEditor::AutoFormatGraph()
 {
-	UFlowGraph* FlowGraph = Cast<UFlowGraph>(FlowAsset->GetGraph());
-	if (FlowGraph)
+	if (!FlowAsset || !GraphEditor.IsValid())
 	{
-		FlowGraph->ValidateAsset(MessageLog);
+		return;
 	}
+
+	const FScopedTransaction Transaction(LOCTEXT("AutoFormatGraph", "Auto-Format Flow Graph"));
+
+	TSet<FGuid> TargetGuids;
+	const TArray<UFlowGraphNode*> SelectedNodes = GraphEditor->GetSelectedFlowNodes();
+	if (SelectedNodes.Num() > 0)
+	{
+		for (const UFlowGraphNode* GraphNode : SelectedNodes)
+		{
+			if (GraphNode)
+			{
+				TargetGuids.Add(GraphNode->NodeGuid);
+			}
+		}
+	}
+
+	// Unselected nodes are measured too, the layout avoids them as obstacles
+	TMap<FGuid, FIntPoint> MeasuredNodeSizes;
+	for (const TPair<FGuid, UFlowNode*>& Pair : FlowAsset->GetNodes())
+	{
+		if (!Pair.Value)
+		{
+			continue;
+		}
+
+		const UEdGraphNode* GraphNode = Pair.Value->GetGraphNode();
+		FSlateRect Bounds;
+		if (GraphNode && GraphEditor->GetBoundsForNode(GraphNode, Bounds, 0.0f))
+		{
+			MeasuredNodeSizes.Add(Pair.Key, FIntPoint(
+				                      FMath::CeilToInt(Bounds.Right - Bounds.Left),
+				                      FMath::CeilToInt(Bounds.Bottom - Bounds.Top)));
+		}
+	}
+
+	TMap<FGuid, FIntPoint> Positions;
+	UFlowGraphEditorLayout::ComputeAutoFormatPositionsWithSizes(FlowAsset, TargetGuids, MeasuredNodeSizes, Positions);
+	UFlowGraphEditorLayout::ApplyPositionsToExistingGraphWithSizes(FlowAsset, Positions, MeasuredNodeSizes);
+
+	GraphEditor->NotifyGraphChanged();
 }
 
 void FFlowAssetEditor::SearchInAsset()
@@ -477,22 +570,31 @@ void FFlowAssetEditor::SearchInAsset()
 	SearchBrowser->FocusForUse();
 }
 
-void FFlowAssetEditor::EditAssetDefaults_Clicked() const
+void FFlowAssetEditor::ContinueFlowExecution()
 {
-	DetailsView->SetObject(FlowAsset);
+	if (UFlowDebugEditorSubsystem* DebugSubsystem = GetFlowDebugEditorSubsystem())
+	{
+		DebugSubsystem->RequestContinue();
+	}
 }
 
-void FFlowAssetEditor::GoToParentInstance()
+void FFlowAssetEditor::StopFlowExecution()
 {
-	const UFlowAsset* AssetThatInstancedThisAsset = FlowAsset->GetInspectedInstance()->GetParentInstance();
-
-	GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(AssetThatInstancedThisAsset->GetTemplateAsset());
-	AssetThatInstancedThisAsset->GetTemplateAsset()->SetInspectedInstance(AssetThatInstancedThisAsset->GetDisplayName());
+	if (UFlowDebugEditorSubsystem* DebugSubsystem = GetFlowDebugEditorSubsystem())
+	{
+		DebugSubsystem->RequestStop();
+	}
 }
 
-bool FFlowAssetEditor::CanGoToParentInstance()
+bool FFlowAssetEditor::IsFlowExecutionHalted()
 {
-	return FlowAsset->GetInspectedInstance() && FlowAsset->GetInspectedInstance()->GetNodeOwningThisAssetInstance() != nullptr;
+	const UFlowDebugEditorSubsystem* DebugSubsystem = GetFlowDebugEditorSubsystem();
+	return DebugSubsystem && DebugSubsystem->IsHaltedAtBreakpoint();
+}
+
+UFlowDebugEditorSubsystem* FFlowAssetEditor::GetFlowDebugEditorSubsystem()
+{
+	return GEngine ? GEngine->GetEngineSubsystem<UFlowDebugEditorSubsystem>() : nullptr;
 }
 
 void FFlowAssetEditor::CreateWidgets()
@@ -507,7 +609,9 @@ void FFlowAssetEditor::CreateWidgets()
 
 		FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
 		DetailsView = PropertyModule.CreateDetailView(Args);
-		DetailsView->SetIsPropertyEditingEnabledDelegate(FIsPropertyEditingEnabled::CreateStatic(&FFlowAssetEditor::CanEdit));
+		DetailsView->SetIsPropertyEditingEnabledDelegate(FIsPropertyEditingEnabled::CreateSP(this, &FFlowAssetEditor::CanEdit));
+		DetailsView->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateStatic(&FFlowAssetEditor::IsPropertyVisible));
+		DetailsView->RegisterInstancedCustomPropertyTypeLayout(UFlowNodeAddOn::StaticClass()->GetFName(), FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FFlowNodeAddOnCustomization::MakeInstance));
 		DetailsView->SetObject(FlowAsset);
 	}
 
@@ -529,25 +633,40 @@ void FFlowAssetEditor::CreateWidgets()
 	FMessageLogModule& MessageLogModule = FModuleManager::LoadModuleChecked<FMessageLogModule>("MessageLog");
 	{
 		RuntimeLogListing = FFlowMessageLogListing::GetLogListing(FlowAsset, EFlowLogType::Runtime);
-		RuntimeLogListing->OnMessageTokenClicked().AddSP(this, &FFlowAssetEditor::OnLogTokenClicked);
 		RuntimeLog = MessageLogModule.CreateLogListingWidget(RuntimeLogListing.ToSharedRef());
 	}
 	{
 		ValidationLogListing = FFlowMessageLogListing::GetLogListing(FlowAsset, EFlowLogType::Validation);
-		ValidationLogListing->OnMessageTokenClicked().AddSP(this, &FFlowAssetEditor::OnLogTokenClicked);
 		ValidationLog = MessageLogModule.CreateLogListingWidget(ValidationLogListing.ToSharedRef());
 	}
 }
 
 void FFlowAssetEditor::CreateGraphWidget()
 {
-	 SAssignNew(GraphEditor, SFlowGraphEditor, SharedThis(this))
-		.DetailsView(DetailsView);
+	SAssignNew(GraphEditor, SFlowGraphEditor, SharedThis(this))
+	.DetailsView(DetailsView)
+	.CanEditInPIE(bCanEditInPIE);
 }
 
-bool FFlowAssetEditor::CanEdit()
+bool FFlowAssetEditor::CanEdit() const
 {
-	return GEditor->PlayWorld == nullptr;
+	return GEditor->PlayWorld == nullptr || bCanEditInPIE;
+}
+
+void FFlowAssetEditor::SetCanEditInPIE(const bool bValue)
+{
+	bCanEditInPIE = bValue;
+}
+
+bool FFlowAssetEditor::IsPropertyVisible(const FPropertyAndParent& PropertyAndParent)
+{
+	const FName CategoryName = FObjectEditorUtils::GetCategoryFName(&PropertyAndParent.Property);
+	if (CategoryName == TEXT("FlowNode") || CategoryName == TEXT("FlowNodeAddOn"))
+	{
+		return false;
+	}
+
+	return PropertyAndParent.Property.GetFName() != TEXT("AddOns") || GetDefault<UFlowGraphEditorSettings>()->bShowAddOnsInNodeDetails;
 }
 
 void FFlowAssetEditor::SetUISelectionState(const FName SelectionOwner)
@@ -597,46 +716,20 @@ void FFlowAssetEditor::JumpToInnerObject(UObject* InnerObject)
 }
 #endif
 
-void FFlowAssetEditor::OnLogTokenClicked(const TSharedRef<IMessageToken>& Token) const
-{
-	if (Token->GetType() == EMessageToken::Object)
-	{
-		const TSharedRef<FUObjectToken> ObjectToken = StaticCastSharedRef<FUObjectToken>(Token);
-		if (const UObject* Object = ObjectToken->GetObject().Get())
-		{
-			if (Object->IsAsset())
-			{
-				GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(const_cast<UObject*>(Object));
-			}
-			else
-			{
-				UE_LOG(LogFlowEditor, Warning, TEXT("Unknown type of hyperlinked object (%s), cannot focus it"), *GetNameSafe(Object));
-			}
-		}
-	}
-	else if (Token->GetType() == EMessageToken::EdGraph && GraphEditor.IsValid())
-	{
-		const TSharedRef<FFlowGraphToken> EdGraphToken = StaticCastSharedRef<FFlowGraphToken>(Token);
-
-		if (const UEdGraphPin* GraphPin = EdGraphToken->GetPin())
-		{
-			if (!GraphPin->IsPendingKill())
-			{
-				GraphEditor->JumpToPin(GraphPin);
-			}
-		}
-		else if (const UEdGraphNode* GraphNode = EdGraphToken->GetGraphNode())
-		{
-			GraphEditor->JumpToNode(GraphNode, true);
-		}
-	}
-}
-
 void FFlowAssetEditor::JumpToNode(const UEdGraphNode* Node) const
 {
-	if (GetFlowGraph().IsValid())
+	if (GraphEditor.IsValid())
 	{
-		GetFlowGraph()->JumpToNode(Node, false);
+		GraphEditor->JumpToNode(Node, false);
 	}
 }
+
+void FFlowAssetEditor::JumpToPin(const UEdGraphPin* Pin) const
+{
+	if (GraphEditor.IsValid())
+	{
+		GraphEditor->JumpToPin(Pin);
+	}
+}
+
 #undef LOCTEXT_NAMESPACE

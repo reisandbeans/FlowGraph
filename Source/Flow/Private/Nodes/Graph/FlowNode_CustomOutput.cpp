@@ -1,6 +1,6 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/Graph/FlowNode_CustomOutput.h"
+
 #include "FlowAsset.h"
 #include "FlowSettings.h"
 
@@ -8,8 +8,7 @@
 
 #define LOCTEXT_NAMESPACE "FlowNode_CustomOutput"
 
-UFlowNode_CustomOutput::UFlowNode_CustomOutput(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
+UFlowNode_CustomOutput::UFlowNode_CustomOutput()
 {
 	OutputPins.Empty();
 }
@@ -53,15 +52,26 @@ void UFlowNode_CustomOutput::ExecuteInput(const FName& PinName)
 }
 
 #if WITH_EDITOR
-FText UFlowNode_CustomOutput::GetNodeTitle() const
+FText UFlowNode_CustomOutput::K2_GetNodeTitle_Implementation() const
 {
-	if (!EventName.IsNone() && UFlowSettings::Get()->bUseAdaptiveNodeTitles)
+	if (!EventName.IsNone() && GetDefault<UFlowSettings>()->bUseAdaptiveNodeTitles)
 	{
 		return FText::Format(LOCTEXT("CustomOutputTitle", "{0} Output"), {FText::FromString(EventName.ToString())});
 	}
 
-	return Super::GetNodeTitle();
+	return Super::K2_GetNodeTitle_Implementation();
 }
 #endif
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_EDITOR
+const FFlowAgentDoc& UFlowNode_CustomOutput::GetAgentDoc() const
+{
+	static const FFlowAgentDoc Doc = MakeAgentDoc(
+		/*Guidance*/ TEXT("Pick EventName from the names declared in the asset's CustomOutputs array, which is what the parent SubGraph node exposes as output pins. Triggering with EventName unset, or set to a name no Custom Output node declares, only logs a warning - it does not fire anything."),
+		/*Tags*/     { TEXT("graph"), TEXT("subgraph"), TEXT("output") },
+		/*Articles*/ {  });
+	return Doc;
+}
+#endif

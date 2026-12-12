@@ -1,52 +1,71 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "FlowAsset.h"
 
 #include "FlowLogChannels.h"
 #include "FlowSettings.h"
 #include "FlowSubsystem.h"
-
+#include "Types/FlowInjectComponentsManager.h"
 #include "AddOns/FlowNodeAddOn.h"
-#include "Interfaces/FlowDataPinGeneratorNodeInterface.h"
+#include "Asset/FlowAssetParams.h"
+#include "Asset/FlowAssetParamsUtils.h"
+#include "Interfaces/FlowGraphOutputDataReceiverInterface.h"
+#include "Types/FlowNamedDataPinProperty.h"
 #include "Nodes/FlowNodeBase.h"
 #include "Nodes/Graph/FlowNode_CustomInput.h"
 #include "Nodes/Graph/FlowNode_CustomOutput.h"
 #include "Nodes/Graph/FlowNode_Start.h"
 #include "Nodes/Graph/FlowNode_SubGraph.h"
+#include "Policies/FlowPinConnectionPolicy.h"
+#include "Policies/FlowPreloadPolicy.h"
+#include "Types/FlowDataPinValue.h"
+#include "Types/FlowStructUtils.h"
 
+#include "Components/ActorComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "Net/UnrealNetwork.h"
+#include "Net/Core/PushModel/PushModel.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
+#include "Algo/AnyOf.h"
 
 #if WITH_EDITOR
+#include "Nodes/Graph/FlowNode_SetGraphOutput.h"
+
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "AssetToolsModule.h"
+#include "ContentBrowserModule.h"
+#include "Misc/DataValidation.h"
+#include "IContentBrowserSingleton.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
+#include "Modules/ModuleManager.h"
+#include "SourceControlHelpers.h"
+#include "UObject/ObjectSaveContext.h"
+#include "UObject/Package.h"
 
 FString UFlowAsset::ValidationError_NodeClassNotAllowed = TEXT("Node class {0} is not allowed in this asset.");
+FString UFlowAsset::ValidationError_AddOnNodeClassNotAllowed = TEXT("AddOn Node class {0} is not allowed in this asset.");
 FString UFlowAsset::ValidationError_NullNodeInstance = TEXT("Node with GUID {0} is NULL");
+FString UFlowAsset::ValidationError_NullAddOnNodeInstance = TEXT("Node with GUID {0} has NULL AddOn(s)");
+FString UFlowAsset::ValidationError_ConnectedToMissingNode = TEXT("Pin {0} on Node with GUID {1} is connected to Node with Guid {2}, which does not exist in {3}. {4}");
+FString UFlowAsset::ValidationError_AdviseResave = TEXT("Open the Flow Asset in editor and resave it.");
 #endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowAsset)
 
 UFlowAsset::UFlowAsset(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
-	, bWorldBound(true)
-#if WITH_EDITORONLY_DATA
-	, FlowGraph(nullptr)
-#endif
 	, AllowedNodeClasses({UFlowNodeBase::StaticClass()})
 	, AllowedInSubgraphNodeClasses({UFlowNode_SubGraph::StaticClass()})
 	, StartNodeClass(UFlowNode_Start::StaticClass())
-	, bStartNodePlacedAsGhostNode(false)
-	, TemplateAsset(nullptr)
-	, FinishPolicy(EFlowFinishPolicy::Keep)
 {
 	if (!AssetGuid.IsValid())
 	{
 		AssetGuid = FGuid::NewGuid();
 	}
 
-	ExpectedOwnerClass = UFlowSettings::Get()->GetDefaultExpectedOwnerClass();
+	ExpectedOwnerClass = GetDefault<UFlowSettings>()->GetDefaultExpectedOwnerClass();
 }
 
 #if WITH_EDITOR
@@ -62,10 +81,25 @@ void UFlowAsset::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEv
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
 
-	if (PropertyChangedEvent.Property && (PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(UFlowAsset, CustomInputs)
-		|| PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(UFlowAsset, CustomOutputs)))
+	const FName ChangedPropertyName = PropertyChangedEvent.GetPropertyName();
+	const FName ChangedMemberPropertyName = PropertyChangedEvent.GetMemberPropertyName();
+	if (PropertyChangedEvent.Property && (ChangedPropertyName == GET_MEMBER_NAME_CHECKED(UFlowAsset, CustomInputs)
+		|| ChangedPropertyName == GET_MEMBER_NAME_CHECKED(UFlowAsset, CustomOutputs)
+		|| ChangedMemberPropertyName == GET_MEMBER_NAME_CHECKED(UFlowAsset, OutputDataPinDeclarations)))
 	{
 		OnSubGraphReconstructionRequested.ExecuteIfBound();
+	}
+
+	if (PropertyChangedEvent.Property && ChangedMemberPropertyName == GET_MEMBER_NAME_CHECKED(UFlowAsset, OutputDataPinDeclarations))
+	{
+		for (const TPair<FGuid, UFlowNode*>& NodePair : GetNodes())
+		{
+			UFlowNode_SetGraphOutput* SetOutputNode = Cast<UFlowNode_SetGraphOutput>(NodePair.Value);
+			if (IsValid(SetOutputNode) && SetOutputNode->TryUpdateAutoDataPins())
+			{
+				SetOutputNode->OnReconstructionRequested.ExecuteIfBound();
+			}
+		}
 	}
 }
 
@@ -84,64 +118,63 @@ void UFlowAsset::PostLoad()
 {
 	Super::PostLoad();
 
-	// If we removed or moved a flow node blueprint (and there is no redirector) we might loose the reference to it resulting
-	// in null pointers in the Nodes FGUID->UFlowNode* Map. So here we iterate over all the Nodes and remove all pairs that
-	// are nulled out.
-
-	TSet<FGuid> NodesToRemoveGUID;
-
-	for (auto& [Guid, Node] : GetNodes())
+	const UPackage* Package = GetPackage();
+	if (IsValid(Package) && !FPackageName::IsTempPackage(Package->GetPathName()))
 	{
-		if (!IsValid(Node))
+		// If we removed or moved a flow node blueprint (and there is no redirector) we might lose the reference to it resulting
+		// in null pointers in the Nodes FGUID->UFlowNode* Map. So here we iterate over all the Nodes and remove all pairs that
+		// are nulled out.
+
+		TSet<FGuid> NodesToRemoveGUID;
+
+		for (const TPair<FGuid, UFlowNode*>& Node : GetNodes())
 		{
-			NodesToRemoveGUID.Emplace(Guid);
+			if (!IsValid(Node.Value))
+			{
+				NodesToRemoveGUID.Emplace(Node.Key);
+			}
 		}
-	}
 
-	for (const FGuid& Guid : NodesToRemoveGUID)
-	{
-		UnregisterNode(Guid);
+		for (const FGuid& Guid : NodesToRemoveGUID)
+		{
+			UnregisterNode(Guid);
+		}
+
+		ReconcileBaseAssetParams(FFlowAssetParamsUtils::GetLastSavedTimestampForObject(this));
 	}
 }
 
-EDataValidationResult UFlowAsset::ValidateAsset(FFlowMessageLog& MessageLog)
+void UFlowAsset::PreSaveRoot(FObjectPreSaveRootContext ObjectSaveContext)
 {
-	// validate nodes
-	for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
-	{
-		if (IsValid(Node.Value))
-		{
-			FText FailureReason;
-			if (!IsNodeOrAddOnClassAllowed(Node.Value->GetClass(), &FailureReason))
-			{
-				const FString ErrorMsg =
-					FailureReason.IsEmpty()
-						? FString::Format(*ValidationError_NodeClassNotAllowed, {*Node.Value->GetClass()->GetName()})
-						: FailureReason.ToString();
+	ReconcileBaseAssetParams(FDateTime::Now());
+	(void)RepairDuplicateAddOnGuids();
+}
 
-				MessageLog.Error(*ErrorMsg, Node.Value);
-			}
+void UFlowAsset::SetupForEditing()
+{
+	InitializePinConnectionPolicy();
 
-			Node.Value->ValidationLog.Messages.Empty();
-			if (Node.Value->ValidateNode() == EDataValidationResult::Invalid)
-			{
-				MessageLog.Messages.Append(Node.Value->ValidationLog.Messages);
-			}
-		}
-		else
-		{
-			const FString ErrorMsg = FString::Format(*ValidationError_NullNodeInstance, {*Node.Key.ToString()});
-			MessageLog.Error(*ErrorMsg, this);
-		}
-	}
-
-	return MessageLog.Messages.Num() > 0 ? EDataValidationResult::Invalid : EDataValidationResult::Valid;
+	// Initialize any customizable Policies before we instantiate nodes
+	InitializePreloadPolicy();
 }
 
 bool UFlowAsset::IsNodeOrAddOnClassAllowed(const UClass* FlowNodeOrAddOnClass, FText* OutOptionalFailureReason) const
 {
 	if (!IsValid(FlowNodeOrAddOnClass))
 	{
+		return false;
+	}
+
+	if (FlowNodeOrAddOnClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+	{
+		if (OutOptionalFailureReason)
+		{
+			*OutOptionalFailureReason = FText::Format(
+				NSLOCTEXT("FlowAsset", "UnsaveableNodeClass",
+					"Class '{0}' cannot be saved because it is abstract, deprecated, or superseded. "
+					"Replace this node or add-on before cooking; its saved reference would be null."),
+				FText::FromString(FlowNodeOrAddOnClass->GetPathName()));
+		}
 		return false;
 	}
 
@@ -166,7 +199,7 @@ bool UFlowAsset::IsNodeOrAddOnClassAllowed(const UClass* FlowNodeOrAddOnClass, F
 
 bool UFlowAsset::CanFlowNodeClassBeUsedByFlowAsset(const UClass& FlowNodeClass) const
 {
-	UFlowNode* NodeDefaults = Cast<UFlowNode>(FlowNodeClass.GetDefaultObject());
+	const UFlowNode* NodeDefaults = Cast<UFlowNode>(FlowNodeClass.GetDefaultObject());
 	if (!NodeDefaults)
 	{
 		check(FlowNodeClass.IsChildOf<UFlowNodeAddOn>());
@@ -223,25 +256,30 @@ bool UFlowAsset::CanFlowAssetUseFlowNodeClass(const UClass& FlowNodeClass) const
 	return true;
 }
 
-bool UFlowAsset::IsFlowNodeClassInDeniedClasses(const UClass& FlowNodeClass) const
+bool UFlowAsset::CanFlowAssetReferenceFlowNode(const UClass& FlowNodeClass, FText* OutOptionalFailureReason) const
 {
-	for (const TSubclassOf<UFlowNodeBase>& DeniedNodeClass : DeniedNodeClasses)
+	if (!GEditor || !IsValid(&FlowNodeClass))
 	{
-		if (DeniedNodeClass && FlowNodeClass.IsChildOf(DeniedNodeClass))
+		return false;
+	}
+
+	// Confirm plugin reference restrictions are being respected
+	FAssetReferenceFilterContext AssetReferenceFilterContext;
+	AssetReferenceFilterContext.AddReferencingAsset(FAssetData(this));
+	const TSharedPtr<IAssetReferenceFilter> FlowAssetReferenceFilter = GEditor->MakeAssetReferenceFilter(AssetReferenceFilterContext);
+	if (FlowAssetReferenceFilter.IsValid())
+	{
+		const FAssetData FlowNodeAssetData(&FlowNodeClass);
+		if (!FlowAssetReferenceFilter->PassesFilter(FlowNodeAssetData, OutOptionalFailureReason))
 		{
-			// Subclasses of a DeniedNodeClass can opt back in to being allowed
-			if (!IsFlowNodeClassInAllowedClasses(FlowNodeClass, DeniedNodeClass))
-			{
-				return true;
-			}
+			return false;
 		}
 	}
 
-	return false;
+	return true;
 }
 
-bool UFlowAsset::IsFlowNodeClassInAllowedClasses(const UClass& FlowNodeClass,
-                                                 const TSubclassOf<UFlowNodeBase>& RequiredAncestor) const
+bool UFlowAsset::IsFlowNodeClassInAllowedClasses(const UClass& FlowNodeClass, const TSubclassOf<UFlowNodeBase>& RequiredAncestor) const
 {
 	if (AllowedNodeClasses.Num() > 0)
 	{
@@ -266,33 +304,175 @@ bool UFlowAsset::IsFlowNodeClassInAllowedClasses(const UClass& FlowNodeClass,
 	return true;
 }
 
-bool UFlowAsset::CanFlowAssetReferenceFlowNode(const UClass& FlowNodeClass, FText* OutOptionalFailureReason) const
+bool UFlowAsset::IsFlowNodeClassInDeniedClasses(const UClass& FlowNodeClass) const
 {
-	if (!GEditor || !IsValid(&FlowNodeClass))
+	for (const TSubclassOf<UFlowNodeBase>& DeniedNodeClass : DeniedNodeClasses)
 	{
-		return false;
-	}
-
-	FAssetReferenceFilterContext AssetReferenceFilterContext;
-
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 5
-	AssetReferenceFilterContext.ReferencingAssets.Add(FAssetData(this));
-#else
-	AssetReferenceFilterContext.AddReferencingAsset(FAssetData(this));
-#endif
-
-	// Confirm plugin reference restrictions are being respected
-	const TSharedPtr<IAssetReferenceFilter> FlowAssetReferenceFilter = GEditor->MakeAssetReferenceFilter(AssetReferenceFilterContext);
-	if (FlowAssetReferenceFilter.IsValid())
-	{
-		const FAssetData FlowNodeAssetData(&FlowNodeClass);
-		if (!FlowAssetReferenceFilter->PassesFilter(FlowNodeAssetData, OutOptionalFailureReason))
+		if (DeniedNodeClass && FlowNodeClass.IsChildOf(DeniedNodeClass))
 		{
-			return false;
+			// Subclasses of a DeniedNodeClass can opt back in to being allowed
+			if (!IsFlowNodeClassInAllowedClasses(FlowNodeClass, DeniedNodeClass))
+			{
+				return true;
+			}
 		}
 	}
 
-	return true;
+	return false;
+}
+
+bool UFlowAsset::ShouldValidateOnSave() const
+{
+	return GetDefault<UFlowSettings>()->bValidateAssetOnSave;
+}
+
+EDataValidationResult UFlowAsset::IsDataValid(FDataValidationContext& Context) const
+{
+	FFlowMessageLog LogResults;
+	const EDataValidationResult Result = ValidateAsset(LogResults);
+
+	for (const TSharedRef<FTokenizedMessage>& Message : LogResults.Messages)
+	{
+		Context.AddMessage(Message);
+	}
+
+	return Result;
+}
+
+EDataValidationResult UFlowAsset::ValidateAsset(FFlowMessageLog& MessageLog) const
+{
+	// A node may report Invalid with warnings only or no messages
+	EDataValidationResult NodesResult = EDataValidationResult::NotValidated;
+
+	// validate runtime nodes
+	for (const TPair<FGuid, UFlowNode*>& NodeIt : ObjectPtrDecay(Nodes))
+	{
+		UFlowNode* Node = NodeIt.Value;
+
+		if (IsValid(Node))
+		{
+			// Check if this node class is still allowed in this asset class
+			FText FailureReason;
+			if (!IsNodeOrAddOnClassAllowed(Node->GetClass(), &FailureReason))
+			{
+				const FString ErrorMsg = !FailureReason.IsEmpty() ? FailureReason.ToString()
+					: FString::Format(*ValidationError_NodeClassNotAllowed, {*Node->GetClass()->GetName()});
+				MessageLog.Error(*ErrorMsg, Node);
+			}
+
+			// Validate node connections
+			for (const TPair<FName, FConnectedPin>& Connection : Node->Connections)
+			{
+				if (!Nodes.Contains(Connection.Value.NodeGuid))
+				{
+					const FString ErrorMsg = FString::Format(*ValidationError_ConnectedToMissingNode, 
+						{*Connection.Key.ToString(), *NodeIt.Key.ToString(), *Connection.Value.NodeGuid.ToString(), GetPathName(), ValidationError_AdviseResave});
+
+					MessageLog.Error(*ErrorMsg, Node);
+				}
+			}
+
+			// Validate node itself
+			NodesResult = CombineDataValidationResults(NodesResult, ValidateNode(*Node, MessageLog));
+
+			// Validate node AddOns
+			NodesResult = CombineDataValidationResults(NodesResult, ValidateAddOnChildren(*Node, MessageLog));
+		}
+		else
+		{
+			const FString ErrorMsg = FString::Format(*ValidationError_NullNodeInstance, {*NodeIt.Key.ToString()});
+			MessageLog.Error(*ErrorMsg, this);
+		}
+	}
+
+	// validate editor's graph
+	OnValidateGraph.ExecuteIfBound(MessageLog);
+
+	// if at least one error has been logged : mark the asset as invalid
+	for (const TSharedRef<FTokenizedMessage>& Msg : MessageLog.Messages)
+	{
+		if (Msg->GetSeverity() == EMessageSeverity::Error)
+		{
+			return EDataValidationResult::Invalid;
+		}
+	}
+
+	if (NodesResult == EDataValidationResult::Invalid)
+	{
+		return EDataValidationResult::Invalid;
+	}
+
+	// otherwise, the asset is considered valid (even with warnings or notes)
+	return EDataValidationResult::Valid;
+}
+
+EDataValidationResult UFlowAsset::ValidateNode(UFlowNodeBase& FlowNodeBase, FFlowMessageLog& MessageLog)
+{
+	FlowNodeBase.ValidationLog.Messages.Empty();
+	const EDataValidationResult NodeResult = FlowNodeBase.ValidateNode();
+	MessageLog.Messages.Append(FlowNodeBase.ValidationLog.Messages);
+
+	return NodeResult;
+}
+
+EDataValidationResult UFlowAsset::ValidateAddOnChildren(UFlowNodeBase& OwnerNode, FFlowMessageLog& MessageLog) const
+{
+	EDataValidationResult ChildrenResult = EDataValidationResult::NotValidated;
+
+	const TArray<UFlowNodeAddOn*>& Children = OwnerNode.GetFlowNodeAddOnChildren();
+	for (UFlowNodeAddOn* Child : Children)
+	{
+		if (IsValid(Child))
+		{
+			TArray<UFlowNodeAddOn*> OtherChildren;
+			OtherChildren.Reserve(Children.Num() - 1);
+			for (UFlowNodeAddOn* OtherChild : Children)
+			{
+				if (IsValid(OtherChild) && OtherChild != Child)
+				{
+					OtherChildren.Add(OtherChild);
+				}
+			}
+
+			if (OwnerNode.CheckAcceptFlowNodeAddOnChild(Child, OtherChildren) == EFlowAddOnAcceptResult::Reject)
+			{
+				const FString ErrorMsg = FString::Printf(
+					TEXT("AddOn '%s' is not a valid child of '%s' with its current sibling set."),
+					*Child->GetClass()->GetName(),
+					*OwnerNode.GetClass()->GetName());
+				MessageLog.Error(*ErrorMsg, &OwnerNode);
+			}
+
+			ChildrenResult = CombineDataValidationResults(ChildrenResult, ValidateAddOnTree(*Child, MessageLog));
+		}
+		else
+		{
+			const FString ErrorMsg = FString::Format(*ValidationError_NullAddOnNodeInstance, {*OwnerNode.GetGuid().ToString()});
+			MessageLog.Error(*ErrorMsg, this);
+		}
+	}
+
+	return ChildrenResult;
+}
+
+EDataValidationResult UFlowAsset::ValidateAddOnTree(UFlowNodeAddOn& AddOn, FFlowMessageLog& MessageLog) const
+{
+	// Filter unauthorized addon nodes
+	FText FailureReason;
+	if (!IsNodeOrAddOnClassAllowed(AddOn.GetClass(), &FailureReason))
+	{
+		const FString ErrorMsg =
+			FailureReason.IsEmpty()
+				? FString::Format(*ValidationError_AddOnNodeClassNotAllowed, {*AddOn.GetClass()->GetName()})
+				: FailureReason.ToString();
+
+		MessageLog.Error(*ErrorMsg, AddOn.GetFlowNodeSelfOrOwner());
+	}
+
+	// Validate AddOn
+	const EDataValidationResult AddOnResult = ValidateNode(AddOn, MessageLog);
+
+	return CombineDataValidationResults(AddOnResult, ValidateAddOnChildren(AddOn, MessageLog));
 }
 
 UFlowNode* UFlowAsset::CreateNode(const UClass* NodeClass, UEdGraphNode* GraphNode)
@@ -309,11 +489,11 @@ void UFlowAsset::RegisterNode(const FGuid& NewGuid, UFlowNode* NewNode)
 	NewNode->SetGuid(NewGuid);
 	Nodes.Emplace(NewGuid, NewNode);
 
-	HarvestNodeConnections();
+	HarvestNodeConnections(NewNode);
 
-	if (TryUpdateManagedFlowPinsForNode(*NewNode))
+	if (NewNode->TryUpdateAutoDataPins())
 	{
-		(void) NewNode->OnReconstructionRequested.ExecuteIfBound();
+		(void)NewNode->OnReconstructionRequested.ExecuteIfBound();
 	}
 }
 
@@ -324,7 +504,7 @@ void UFlowAsset::UnregisterNode(const FGuid& NodeGuid)
 
 	HarvestNodeConnections();
 
-	MarkPackageDirty();
+	(void)MarkPackageDirty();
 }
 
 void UFlowAsset::HarvestNodeConnections(UFlowNode* TargetNode)
@@ -360,12 +540,23 @@ void UFlowAsset::HarvestNodeConnections(UFlowNode* TargetNode)
 		bool bNodeDirty = false;
 
 		TMap<FName, FConnectedPin> FoundConnections;
-		const TArray<UEdGraphPin*>& GraphNodePins = FlowNode->GetGraphNode()->Pins;
+		const UEdGraphNode* EdGraphNode = FlowNode->GetGraphNode();
+
+		if (!IsValid(EdGraphNode))
+		{
+			// A node may exist in Nodes map without a GraphNode if the importer has populated
+			// the asset before RegraphFlowAsset has finished linking runtime nodes to their
+			// editor counterparts.
+			// Such nodes have no pins to harvest yet. Skip them.
+			continue;
+		}
+
+		const TArray<UEdGraphPin*>& GraphNodePins = EdGraphNode->Pins;
 
 		for (const UEdGraphPin* ThisPin : GraphNodePins)
 		{
 			const bool bIsExecPin = FFlowPin::IsExecPinCategory(ThisPin->PinType.PinCategory);
-			const bool bIsDataPin = FFlowPin::IsDataPinCategory(ThisPin->PinType.PinCategory);
+			const bool bIsDataPin = !bIsExecPin;
 			const bool bIsOutputPin = (ThisPin->Direction == EGPD_Output);
 			const bool bIsInputPin = (ThisPin->Direction == EGPD_Input);
 			const bool bHasAtLeastOneConnection = ThisPin->LinkedTo.Num() > 0;
@@ -429,70 +620,24 @@ void UFlowAsset::HarvestNodeConnections(UFlowNode* TargetNode)
 	}
 }
 
-bool UFlowAsset::TryUpdateManagedFlowPinsForNode(UFlowNode& FlowNode)
+bool UFlowAsset::TryGetDefaultForInputPinName(const FStructProperty& StructProperty, const void* Container, FString& OutString)
 {
-	const UClass* FlowNodeClass = FlowNode.GetClass();
-	if (!IsValid(FlowNodeClass))
+	// We also look in the USTRUCT for DefaultForInputFlowPin
+	const FString* DefaultForInputFlowPinName = StructProperty.Struct->FindMetaData(FFlowPin::MetadataKey_DefaultForInputFlowPin);
+
+	if (DefaultForInputFlowPinName)
 	{
-		return false;
+		OutString = *DefaultForInputFlowPinName;
+
+		return true;
 	}
 
-	// Setup the working data struct
-	FFlowHarvestDataPinsWorkingData WorkingData =
-		FFlowHarvestDataPinsWorkingData(
-			FlowNode,
-			FlowNode.GetPinNameToBoundPropertyNameMap(),
-			FlowNode.GetAutoInputDataPins(),
-			FlowNode.GetAutoOutputDataPins());
+	// For blueprint use, we allow the Value structs to set input pins via editor-only data
 
-	// Some nodes can auto-generate some pins directly, 
-	// so let them append their pins into our arrays first.
-	if (IFlowDataPinGeneratorNodeInterface* AutoGeneratorNode = Cast<IFlowDataPinGeneratorNodeInterface>(&FlowNode))
+	const FFlowDataPinValue* DataPinValue = FlowStructUtils::CastStructValue<FFlowDataPinValue>(StructProperty, Container);
+	if (DataPinValue && DataPinValue->IsInputPin())
 	{
-		AutoGeneratorNode->AutoGenerateDataPins(
-			WorkingData.PinNameToBoundPropertyNameMapNext,
-			WorkingData.AutoInputDataPinsNext,
-			WorkingData.AutoOutputDataPinsNext);
-	}
-
-	// Try to harvest pins to auto-generate and/or bind to for each property in the flow node
-	for (TFieldIterator<FProperty> PropertyIt(FlowNodeClass); PropertyIt; ++PropertyIt)
-	{
-		HarvestFlowPinMetadataForProperty(*PropertyIt, WorkingData);
-	}
-
-	// Check if the pin name to bound property map changed
-	WorkingData.bPinNameMapChanged |= WorkingData.DidPinNameToBoundPropertyNameMapChange();
-
-	// If the auto-generated data pins array changed, it counts as dirty as well
-	const bool bAutoInputDataPinsChanged = WorkingData.DidAutoInputDataPinsChange();
-	const bool bAutoOutputDataPinsChanged = WorkingData.DidAutoOutputDataPinsChange();
-
-	if (WorkingData.bPinNameMapChanged || bAutoInputDataPinsChanged || bAutoOutputDataPinsChanged)
-	{
-		FlowNode.SetFlags(RF_Transactional);
-		FlowNode.Modify();
-
-		// Lock-in the data that changed.
-		if (WorkingData.bPinNameMapChanged)
-		{
-			FlowNode.SetPinNameToBoundPropertyNameMap(WorkingData.PinNameToBoundPropertyNameMapNext);
-		}
-
-		if (bAutoInputDataPinsChanged || bAutoOutputDataPinsChanged)
-		{
-			if (bAutoInputDataPinsChanged)
-			{
-				FlowNode.SetAutoInputDataPins(WorkingData.AutoInputDataPinsNext);
-			}
-
-			if (bAutoOutputDataPinsChanged)
-			{
-				FlowNode.SetAutoOutputDataPins(WorkingData.AutoOutputDataPinsNext);
-			}
-		}
-
-		FlowNode.PostEditChange();
+		OutString.Empty();
 
 		return true;
 	}
@@ -500,395 +645,34 @@ bool UFlowAsset::TryUpdateManagedFlowPinsForNode(UFlowNode& FlowNode)
 	return false;
 }
 
-void UFlowAsset::HarvestFlowPinMetadataForProperty(const FProperty* Property, FFlowHarvestDataPinsWorkingData& InOutData)
-{
-	FText PinDisplayName = Property->GetDisplayNameText();
-	const FName& PinAuthoredName = Property->GetFName();
-
-	// Default assumption is the pin is will be a output pin, if no metadata is specified (ie, bIsSourceForOutputPin == false),
-	// because this is the most common case (the auto-generated input-pin-from-property case is only for defaulting)
-	TArray<FFlowPin>* FlowPinArray = &InOutData.AutoOutputDataPinsNext;
-
-	const FString* SourceForOutputFlowPinName = Property->FindMetaData(FFlowPin::MetadataKey_SourceForOutputFlowPin);
-	const FString* DefaultForInputFlowPinName = Property->FindMetaData(FFlowPin::MetadataKey_DefaultForInputFlowPin);
-
-	if (SourceForOutputFlowPinName && DefaultForInputFlowPinName)
-	{
-		LogError(
-			FString::Printf(TEXT("Error.  A property cannot be both a %s and %s"),
-			                *FFlowPin::MetadataKey_SourceForOutputFlowPin.ToString(),
-			                *FFlowPin::MetadataKey_DefaultForInputFlowPin.ToString()),
-			InOutData.FlowNode);
-
-		return;
-	}
-
-	if (SourceForOutputFlowPinName)
-	{
-		const FString SpecifyOutputPinNameString = *SourceForOutputFlowPinName;
-
-		if (SpecifyOutputPinNameString.Len() > 0)
-		{
-			// Replace the default PinDisplayName with the name specified in the Metadata value
-			PinDisplayName = FText::FromString(SpecifyOutputPinNameString);
-		}
-	}
-	else if (DefaultForInputFlowPinName)
-	{
-		const FString SpecifyInputPinNameString = *DefaultForInputFlowPinName;
-
-		if (SpecifyInputPinNameString.Len() > 0)
-		{
-			// Replace the default PinDisplayName with the name specified in the Metadata value
-			PinDisplayName = FText::FromString(SpecifyInputPinNameString);
-		}
-
-		// If the property is a Default Input for a data pin, then we need to generate the pin in the
-		// Input Pins array.
-		FlowPinArray = &InOutData.AutoInputDataPinsNext;
-	}
-
-	// Check for relevant metadata keys on the property's USTRUCT()
-	const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
-	if (StructProperty && StructProperty->Struct)
-	{
-		const UScriptStruct* ScriptStruct = StructProperty->Struct;
-
-		// We also look in the USTRUCT for DefaultForInputFlowPin
-		DefaultForInputFlowPinName = ScriptStruct->FindMetaData(FFlowPin::MetadataKey_DefaultForInputFlowPin);
-		if (DefaultForInputFlowPinName)
-		{
-			// If the property is a Default Input for a data pin, then we need to generate the pin in the
-			// Input Pins array.
-			FlowPinArray = &InOutData.AutoInputDataPinsNext;
-		}
-
-		if (const FString* AutoPinType = ScriptStruct->FindMetaData(FFlowPin::MetadataKey_FlowPinType))
-		{
-			const bool bIsInputPin = DefaultForInputFlowPinName != nullptr;
-
-			// Auto-generate the pin for this property
-			if (!TryCreateFlowDataPinFromMetadataValue(*AutoPinType, *InOutData.FlowNode, *Property, PinDisplayName, bIsInputPin, FlowPinArray))
-			{
-				LogError(FString::Printf(TEXT("Error.  Unknown value %s for metadata %s"), **AutoPinType, *FFlowPin::MetadataKey_FlowPinType.ToString()), InOutData.FlowNode);
-
-				return;
-			}
-
-			// Add a binding for the new pin to its property
-			AddDataPinPropertyBindingToMap(
-				PinAuthoredName,
-				Property->GetFName(),
-				InOutData);
-
-			return;
-		}
-	}
-
-	const FString* AutoPinType = Property->FindMetaData(FFlowPin::MetadataKey_FlowPinType);
-
-	if (!SourceForOutputFlowPinName && !DefaultForInputFlowPinName && !AutoPinType)
-	{
-		// If we didn't detect any the relevent metadata keys, we can exit early
-
-		return;
-	}
-
-	if (AutoPinType)
-	{
-		// Auto-generate the desired pin for this property
-		const bool bIsInputPin = DefaultForInputFlowPinName != nullptr;
-
-		if (!TryCreateFlowDataPinFromMetadataValue(*AutoPinType, *InOutData.FlowNode, *Property, PinDisplayName, bIsInputPin, FlowPinArray))
-		{
-			LogError(FString::Printf(TEXT("Unknown value %s for metadata %s"), **AutoPinType, *FFlowPin::MetadataKey_FlowPinType.ToString()), InOutData.FlowNode);
-
-			return;
-		}
-	}
-	else if (SourceForOutputFlowPinName)
-	{
-		// Bind to the output data pin to source from the property (but do not auto-generate the pin)
-
-		FFlowPin* FoundFlowPin = InOutData.FlowNode->FindOutputPinByName(PinAuthoredName);
-		if (!FoundFlowPin)
-		{
-			LogError(FString::Printf(TEXT("Could not find bound data pin named %s for property %s"), *PinAuthoredName.ToString(), *Property->GetName()), InOutData.FlowNode);
-
-			return;
-		}
-	}
-	else if (DefaultForInputFlowPinName)
-	{
-		// Bind to the input data pin to default its value from the property (but do not auto-generate the pin)
-
-		FFlowPin* FoundFlowPin = InOutData.FlowNode->FindInputPinByName(PinAuthoredName);
-		if (!FoundFlowPin)
-		{
-			LogError(FString::Printf(TEXT("Could not find bound data pin named %s for property %s"), *PinAuthoredName.ToString(), *Property->GetName()), InOutData.FlowNode);
-
-			return;
-		}
-	}
-
-	// Add a binding for the data pin to its property
-	AddDataPinPropertyBindingToMap(
-		PinAuthoredName,
-		Property->GetFName(),
-		InOutData);
-}
-
-void UFlowAsset::AddDataPinPropertyBindingToMap(
-	const FName& PinAuthoredName,
-	const FName& PropertyAuthoredName,
-	FFlowHarvestDataPinsWorkingData& InOutData)
-{
-	// Add a new entry in the map for this DataPin name to the property it sources from
-	InOutData.PinNameToBoundPropertyNameMapNext.Add(PinAuthoredName, PropertyAuthoredName);
-}
-
-template <typename TEnumProperty, typename TVectorProperty, typename TRotatorProperty, typename TTransformProperty, typename TGameplayTagProperty, typename TGameplayTagContainerProperty,
-          typename TInstancedStructProperty, typename TObjectProperty, typename TClassProperty>
-void AddPinForPinType(EFlowPinType PinType, UFlowNode& FlowNode, const FProperty& Property, const FText& PinDisplayName, TArray<FFlowPin>* InOutDataPinsNext)
-{
-	const FName& PinAuthoredName = Property.GetFName();
-
-	// Some of the FlowPinTypes require a SubCategoryObject to fully define the type, so
-	// we need to find that for the cases that it applies to.
-
-	FLOW_ASSERT_ENUM_MAX(EFlowPinType, 16);
-
-	FFlowPin& NewFlowPin = InOutDataPinsNext->Add_GetRef(FFlowPin(PinAuthoredName, PinDisplayName));
-	switch (PinType)
-	{
-	case EFlowPinType::Enum:
-		{
-			UEnum* EnumClass = nullptr;
-
-			if (const FStructProperty* StructProperty = CastField<FStructProperty>(&Property))
-			{
-				// Check for a wrapper struct to get the enum data from
-				const UStruct* ScriptStruct = TEnumProperty::StaticStruct();
-				if (StructProperty->Struct == ScriptStruct)
-				{
-					TEnumProperty ValueStruct;
-					StructProperty->GetValue_InContainer(&FlowNode, &ValueStruct);
-
-					EnumClass = ValueStruct.EnumClass;
-				}
-			}
-			else if (const FEnumProperty* EnumProperty = CastField<FEnumProperty>(&Property))
-			{
-				// Get the enum data from the FEnumProperty
-				EnumClass = EnumProperty->GetEnum();
-			}
-
-			NewFlowPin.SetPinType(PinType, EnumClass);
-		}
-		break;
-
-	case EFlowPinType::Vector:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TVectorProperty, FVector>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::Rotator:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TRotatorProperty, FRotator>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::Transform:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TTransformProperty, FTransform>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::GameplayTag:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TGameplayTagProperty, FGameplayTag>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::GameplayTagContainer:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TGameplayTagContainerProperty, FGameplayTagContainer>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::InstancedStruct:
-		{
-			UScriptStruct* ValueStructType = FFlowDataPinProperty::FindScriptStructForFlowDataPinProperty<TInstancedStructProperty, FInstancedStruct>(Property);
-			NewFlowPin.SetPinType(PinType, ValueStructType);
-		}
-		break;
-
-	case EFlowPinType::Object:
-		{
-			UClass* Class = nullptr;
-			if (const FStructProperty* StructProperty = CastField<FStructProperty>(&Property))
-			{
-				const UStruct* ScriptStruct = TObjectProperty::StaticStruct();
-				static const UStruct* SoftObjectPathStruct = TBaseStructure<FSoftObjectPath>::Get();
-
-				if (StructProperty->Struct == ScriptStruct)
-				{
-					TObjectProperty ValueStruct;
-					StructProperty->GetValue_InContainer(&FlowNode, &ValueStruct);
-
-					// Get the Object property's base UClass from the FFlowDataPinProperty
-					Class = ValueStruct.DeriveObjectClass(*StructProperty);
-				}
-				else if (StructProperty->Struct == SoftObjectPathStruct)
-				{
-					// Get the Object property's base UClass from the struct property's MetaData
-					Class = FFlowDataPinOutputProperty_Object::TryGetObjectClassFromProperty(*StructProperty);
-				}
-			}
-			else if (const FObjectProperty* ObjectProperty = CastField<FObjectProperty>(&Property))
-			{
-				// Get the Object property's base UClass from the property's MetaData
-				Class = ObjectProperty->PropertyClass;
-			}
-			else if (const FSoftObjectProperty* SoftObjectProperty = CastField<FSoftObjectProperty>(&Property))
-			{
-				// Get the Object property's base UClass from the property's MetaData
-				Class = SoftObjectProperty->PropertyClass;
-			}
-			else if (const FWeakObjectProperty* WeakObjectProperty = CastField<FWeakObjectProperty>(&Property))
-			{
-				// Get the Object property's base UClass from the property's MetaData
-				Class = WeakObjectProperty->PropertyClass;
-			}
-			else if (const FLazyObjectProperty* LazyObjectProperty = CastField<FLazyObjectProperty>(&Property))
-			{
-				// Get the Object property's base UClass from the property's MetaData
-				Class = LazyObjectProperty->PropertyClass;
-			}
-
-			NewFlowPin.SetPinType(PinType, Class);
-		}
-		break;
-
-	case EFlowPinType::Class:
-		{
-			UClass* Class = nullptr;
-			if (const FStructProperty* StructProperty = CastField<FStructProperty>(&Property))
-			{
-				const UStruct* ScriptStruct = TClassProperty::StaticStruct();
-				static const UStruct* SoftClassPathStruct = TBaseStructure<FSoftClassPath>::Get();
-
-				if (StructProperty->Struct == ScriptStruct)
-				{
-					TClassProperty ValueStruct;
-					StructProperty->GetValue_InContainer(&FlowNode, &ValueStruct);
-
-					// Get the Class property's base UClass from the FFlowDataPinProperty
-					Class = ValueStruct.DeriveMetaClass(*StructProperty);
-				}
-				else if (StructProperty->Struct == SoftClassPathStruct)
-				{
-					// Get the Class property's base UClass from the struct property's MetaData
-					Class = FFlowDataPinOutputProperty_Class::TryGetMetaClassFromProperty(*StructProperty);
-				}
-			}
-			else if (const FClassProperty* ClassProperty = CastField<FClassProperty>(&Property))
-			{
-				// Get the Class property's base UClass from the property's MetaData
-				Class = ClassProperty->MetaClass;
-			}
-			else if (const FSoftClassProperty* SoftClassProperty = CastField<FSoftClassProperty>(&Property))
-			{
-				// Get the Class property's base UClass from the property's MetaData
-				Class = SoftClassProperty->MetaClass;
-			}
-
-			NewFlowPin.SetPinType(PinType, Class);
-		}
-		break;
-
-	default:
-		{
-			NewFlowPin.SetPinType(PinType);
-		}
-		break;
-	}
-}
-
-bool UFlowAsset::TryCreateFlowDataPinFromMetadataValue(
-	const FString& MetadataValue,
-	UFlowNode& FlowNode,
-	const FProperty& Property,
-	const FText& PinDisplayName,
-	const bool bIsInputPin,
-	TArray<FFlowPin>* InOutDataPinsNext) const
-{
-	check(InOutDataPinsNext);
-
-	const TArray<FName>& CachedEnumValueNames = FFlowPin::GetFlowPinTypeEnumValuesWithoutSpaces();
-
-	const FName MetadataValueAsName = FName(MetadataValue);
-
-	for (EFlowPinType PinType : TEnumRange<EFlowPinType>())
-	{
-		const int32 PinTypeAsInt = FlowEnum::ToInt(PinType);
-		check(CachedEnumValueNames.IsValidIndex(PinTypeAsInt));
-		const FName& EnumValueAsName = CachedEnumValueNames[PinTypeAsInt];
-
-		if (MetadataValueAsName == EnumValueAsName)
-		{
-			if (bIsInputPin)
-			{
-				AddPinForPinType<
-					FFlowDataPinInputProperty_Enum,
-					FFlowDataPinInputProperty_Vector,
-					FFlowDataPinInputProperty_Rotator,
-					FFlowDataPinInputProperty_Transform,
-					FFlowDataPinInputProperty_GameplayTag,
-					FFlowDataPinInputProperty_GameplayTagContainer,
-					FFlowDataPinInputProperty_InstancedStruct,
-					FFlowDataPinInputProperty_Object,
-					FFlowDataPinInputProperty_Class>(
-					PinType,
-					FlowNode,
-					Property,
-					PinDisplayName,
-					InOutDataPinsNext);
-			}
-			else
-			{
-				AddPinForPinType<
-					FFlowDataPinOutputProperty_Enum,
-					FFlowDataPinOutputProperty_Vector,
-					FFlowDataPinOutputProperty_Rotator,
-					FFlowDataPinOutputProperty_Transform,
-					FFlowDataPinOutputProperty_GameplayTag,
-					FFlowDataPinOutputProperty_GameplayTagContainer,
-					FFlowDataPinOutputProperty_InstancedStruct,
-					FFlowDataPinOutputProperty_Object,
-					FFlowDataPinOutputProperty_Class>(
-					PinType,
-					FlowNode,
-					Property,
-					PinDisplayName,
-					InOutDataPinsNext);
-			}
-
-			return true;
-		}
-	}
-
-	// Subclasses of UFlowAsset can extend the supported MetadataValues -> FFlowPin mappings
-	return false;
-}
-
 #endif
+
+TArray<UFlowNode*> UFlowAsset::GetAllNodes() const
+{
+	TArray<TObjectPtr<UFlowNode>> AllNodes;
+	AllNodes.Reserve(Nodes.Num());
+	Nodes.GenerateValueArray(AllNodes);
+
+	return ObjectPtrDecay(AllNodes);
+}
+
+TArray<UFlowNode*> UFlowAsset::GetNodesInExecutionOrder(UFlowNode* FirstIteratedNode, const TSubclassOf<UFlowNode> FlowNodeClass) const
+{
+	TArray<UFlowNode*> FoundNodes;
+	GetNodesInExecutionOrder<UFlowNode>(FirstIteratedNode, FoundNodes);
+
+	// filter out nodes by class
+	for (int32 i = FoundNodes.Num() - 1; i >= 0; i--)
+	{
+		if (!FoundNodes[i]->GetClass()->IsChildOf(FlowNodeClass))
+		{
+			FoundNodes.RemoveAt(i);
+		}
+	}
+	FoundNodes.Shrink();
+
+	return FoundNodes;
+}
 
 UFlowNode_Start* UFlowAsset::GetDefaultEntryNode() const
 {
@@ -913,39 +697,78 @@ UFlowNode_Start* UFlowAsset::GetDefaultEntryNode() const
 	return FirstStartNode;
 }
 
-#if WITH_EDITOR
-void UFlowAsset::AddCustomInput(const FName& EventName)
+int32 UFlowAsset::RepairDuplicateAddOnGuids() const
 {
-	if (!CustomInputs.Contains(EventName))
+	TSet<FGuid> SeenAddOnGuids;
+	int32 NumRepaired = 0;
+
+	TFunction<void(UFlowNodeAddOn&)> RepairAddOnTree = [this, &SeenAddOnGuids, &NumRepaired, &RepairAddOnTree](UFlowNodeAddOn& AddOn)
 	{
-		CustomInputs.Add(EventName);
+		bool bAlreadyInSet = false;
+		SeenAddOnGuids.Add(AddOn.GetGuid(), &bAlreadyInSet);
+
+		if (bAlreadyInSet)
+		{
+			const FGuid OldGuid = AddOn.GetGuid();
+			const FGuid NewGuid = FGuid::NewGuid();
+			AddOn.SetGuid(NewGuid);
+			SeenAddOnGuids.Add(NewGuid);
+			++NumRepaired;
+
+			UE_LOG(LogFlow, Log, TEXT("RepairDuplicateAddOnGuids: %s AddOn %s had duplicate Guid %s, re-minted to %s"),
+				*GetPathName(), *AddOn.GetName(), *OldGuid.ToString(), *NewGuid.ToString());
+		}
+
+		for (UFlowNodeAddOn* Child : AddOn.GetFlowNodeAddOnChildren())
+		{
+			if (IsValid(Child))
+			{
+				RepairAddOnTree(*Child);
+			}
+		}
+	};
+
+	for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
+	{
+		if (!IsValid(Node.Value))
+		{
+			continue;
+		}
+
+		for (UFlowNodeAddOn* AddOn : Node.Value->GetFlowNodeAddOnChildren())
+		{
+			if (IsValid(AddOn))
+			{
+				RepairAddOnTree(*AddOn);
+			}
+		}
 	}
+
+	return NumRepaired;
 }
 
-void UFlowAsset::RemoveCustomInput(const FName& EventName)
+TArray<UFlowNode*> UFlowAsset::GatherNodesConnectedToAllInputs() const
 {
-	if (CustomInputs.Contains(EventName))
-	{
-		CustomInputs.Remove(EventName);
-	}
-}
+	TSet<TObjectKey<UFlowNode>> IteratedNodes;
+	TArray<UFlowNode*> ConnectedNodes;
 
-void UFlowAsset::AddCustomOutput(const FName& EventName)
-{
-	if (!CustomOutputs.Contains(EventName))
+	// Nodes connected to the Start node
+	if (UFlowNode* DefaultEntryNode = GetDefaultEntryNode())
 	{
-		CustomOutputs.Add(EventName);
+		GetNodesInExecutionOrder_Recursive(DefaultEntryNode, IteratedNodes, ConnectedNodes);
 	}
-}
 
-void UFlowAsset::RemoveCustomOutput(const FName& EventName)
-{
-	if (CustomOutputs.Contains(EventName))
+	// Nodes connected to Custom Input node(s)
+	for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
 	{
-		CustomOutputs.Remove(EventName);
+		if (UFlowNode_CustomInput* CustomInput = Cast<UFlowNode_CustomInput>(Node.Value))
+		{
+			GetNodesInExecutionOrder_Recursive(CustomInput, IteratedNodes, ConnectedNodes);
+		}
 	}
+
+	return ConnectedNodes;
 }
-#endif // WITH_EDITOR
 
 UFlowNode_CustomInput* UFlowAsset::TryFindCustomInputNodeByEventName(const FName& EventName) const
 {
@@ -1013,23 +836,231 @@ TArray<FName> UFlowAsset::GatherCustomOutputNodeEventNames() const
 	return Results;
 }
 
-TArray<UFlowNode*> UFlowAsset::GetNodesInExecutionOrder(UFlowNode* FirstIteratedNode, const TSubclassOf<UFlowNode> FlowNodeClass)
+#if WITH_EDITOR
+void UFlowAsset::RebuildCustomInterfaceLists()
 {
-	TArray<UFlowNode*> FoundNodes;
-	GetNodesInExecutionOrder<UFlowNode>(FirstIteratedNode, FoundNodes);
+	CustomInputs.Reset();
+	CustomOutputs.Reset();
 
-	// filter out nodes by class
-	for (int32 i = FoundNodes.Num() - 1; i >= 0; i--)
+	for (const TPair<FGuid, UFlowNode*>& Pair : ObjectPtrDecay(Nodes))
 	{
-		if (!FoundNodes[i]->GetClass()->IsChildOf(FlowNodeClass))
+		if (const UFlowNode_CustomInput* InputNode = Cast<UFlowNode_CustomInput>(Pair.Value))
 		{
-			FoundNodes.RemoveAt(i);
+			if (!InputNode->GetEventName().IsNone())
+			{
+				CustomInputs.AddUnique(InputNode->GetEventName());
+			}
+		}
+		else if (const UFlowNode_CustomOutput* OutputNode = Cast<UFlowNode_CustomOutput>(Pair.Value))
+		{
+			if (!OutputNode->GetEventName().IsNone())
+			{
+				CustomOutputs.AddUnique(OutputNode->GetEventName());
+			}
 		}
 	}
-	FoundNodes.Shrink();
-
-	return FoundNodes;
 }
+
+void UFlowAsset::AddCustomInput(const FName& EventName)
+{
+	if (!CustomInputs.Contains(EventName))
+	{
+		CustomInputs.Add(EventName);
+	}
+}
+
+void UFlowAsset::RemoveCustomInput(const FName& EventName)
+{
+	if (CustomInputs.Contains(EventName))
+	{
+		CustomInputs.Remove(EventName);
+	}
+}
+
+void UFlowAsset::AddCustomOutput(const FName& EventName)
+{
+	if (!CustomOutputs.Contains(EventName))
+	{
+		CustomOutputs.Add(EventName);
+	}
+}
+
+void UFlowAsset::RemoveCustomOutput(const FName& EventName)
+{
+	if (CustomOutputs.Contains(EventName))
+	{
+		CustomOutputs.Remove(EventName);
+	}
+}
+#endif // WITH_EDITOR
+
+#if WITH_EDITOR
+void UFlowAsset::InitializePinConnectionPolicy()
+{
+	const FInstancedStruct& SourceStruct = GetDefault<UFlowSettings>()->PinConnectionPolicy;
+	if (ensure(SourceStruct.IsValid()))
+	{
+		PinConnectionPolicy.InitializeAsScriptStruct(SourceStruct.GetScriptStruct(), SourceStruct.GetMemory());
+	}
+}
+#endif
+
+const FFlowPinConnectionPolicy& UFlowAsset::GetPinConnectionPolicy() const
+{
+	// Runtime instances delegate to their template, which holds the serialized policy
+	if (!PinConnectionPolicy.IsValid() && IsValid(TemplateAsset))
+	{
+		return TemplateAsset->GetPinConnectionPolicy();
+	}
+
+	// Graceful fallback: if PinConnectionPolicy was never initialized (asset predates this feature,
+	// or was never opened in editor), read directly from Project Settings at runtime.
+	if (!PinConnectionPolicy.IsValid())
+	{
+		const FFlowPinConnectionPolicy* SettingsPolicy = GetDefault<UFlowSettings>()->GetPinConnectionPolicy();
+		ensureAlways(SettingsPolicy);
+		if (SettingsPolicy)
+		{
+			return *SettingsPolicy;
+		}
+	}
+
+	check(PinConnectionPolicy.IsValid());
+	return PinConnectionPolicy.Get();
+}
+
+TArray<FConnectedPin> UFlowAsset::GatherPinsConnectedToPin(const FConnectedPin& Pin) const
+{
+	TArray<FConnectedPin> ConnectedPins;
+
+	// Connections are only stored on one of the Nodes they connect depending on pin type.
+	// As such, we need to iterate all Nodes to find all possible Connections for the Pin.
+	for (const auto& GuidNodePair : Nodes)
+	{
+		if (IsValid(GuidNodePair.Value))
+		{
+			ConnectedPins.Append(GuidNodePair.Value->GetKnownConnectionsToPin(Pin));
+		}
+	}
+
+	return ConnectedPins;
+}
+
+#if WITH_EDITOR
+UFlowAssetParams* UFlowAsset::GenerateParamsFromStartNode()
+{
+	if (BaseAssetParams.AssetPtr.IsValid())
+	{
+		UE_LOG(LogFlow, Warning, TEXT("BaseAssetParams already exists for %s: %s"), *GetPathName(), *BaseAssetParams.AssetPtr.ToString());
+		return BaseAssetParams.AssetPtr.LoadSynchronous();
+	}
+
+	// Get the Start node
+	IFlowNamedPropertiesSupplierInterface* NamedPropertiesSupplier = Cast<IFlowNamedPropertiesSupplierInterface>(GetDefaultEntryNode());
+	if (!NamedPropertiesSupplier)
+	{
+		UE_LOG(LogFlow, Error, TEXT("No valid Start node found for generating params in %s"), *GetPathName());
+		return nullptr;
+	}
+
+	// Determine the params asset name
+	const FString ParamsAssetName = GenerateParamsAssetName();
+	if (ParamsAssetName.IsEmpty())
+	{
+		UE_LOG(LogFlow, Error, TEXT("Generated empty params asset name for %s"), *GetPathName());
+		return nullptr;
+	}
+
+	// Create the params asset
+	const FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
+	const FString PackagePath = FPackageName::GetLongPackagePath(GetPackage()->GetPathName());
+	FString UniquePackageName, UniqueAssetName;
+	AssetToolsModule.Get().CreateUniqueAssetName(PackagePath + TEXT("/") + ParamsAssetName, TEXT(""), UniquePackageName, UniqueAssetName);
+
+	UFlowAssetParams* NewParams = Cast<UFlowAssetParams>(
+		AssetToolsModule.Get().CreateAsset(UniqueAssetName, PackagePath, UFlowAssetParams::StaticClass(), nullptr));
+	if (!IsValid(NewParams))
+	{
+		UE_LOG(LogFlow, Error, TEXT("Failed to create Flow Asset Params: %s"), *UniqueAssetName);
+		return nullptr;
+	}
+
+	// Reconfigure with the new properties
+	NewParams->ConfigureFlowAssetParams(this, nullptr, NamedPropertiesSupplier->GetMutableNamedProperties());
+
+	// Source control integration
+	if (USourceControlHelpers::IsAvailable())
+	{
+		const FString FileName = USourceControlHelpers::PackageFilename(NewParams->GetPathName());
+		if (!USourceControlHelpers::CheckOutOrAddFile(FileName))
+		{
+			UE_LOG(LogFlow, Warning, TEXT("Failed to check out/add %s; saved in-memory only"), *NewParams->GetPathName());
+		}
+	}
+
+	// Assign to BaseAssetParams and sync Content Browser
+	BaseAssetParams.AssetPtr = NewParams;
+
+	const FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry");
+	AssetRegistryModule.Get().AssetCreated(NewParams);
+
+	const FContentBrowserModule& ContentBrowserModule = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
+	const TArray<UObject*> AssetsToSync = {NewParams};
+	ContentBrowserModule.Get().SyncBrowserToAssets(AssetsToSync, true);
+
+	return NewParams;
+}
+
+FString UFlowAsset::GenerateParamsAssetName() const
+{
+	const FString FlowAssetName = GetName();
+
+	const int32 UnderscoreIndex = FlowAssetName.Find(TEXT("_"), ESearchCase::CaseSensitive);
+
+	if (UnderscoreIndex != INDEX_NONE)
+	{
+		const FString Prefix = FlowAssetName.Left(UnderscoreIndex);
+		const FString Suffix = FlowAssetName.Mid(UnderscoreIndex + 1);
+		return FString::Printf(TEXT("%sParams_%s"), *Prefix, *Suffix);
+	}
+	else
+	{
+		return FlowAssetName + TEXT("Params");
+	}
+}
+
+void UFlowAsset::ReconcileBaseAssetParams(const FDateTime& AssetLastSavedTimestamp)
+{
+	if (BaseAssetParams.AssetPtr.IsNull())
+	{
+		return;
+	}
+
+	UFlowAssetParams* BaseAssetParamsPtr = BaseAssetParams.AssetPtr.LoadSynchronous();
+	if (!IsValid(BaseAssetParamsPtr))
+	{
+		UE_LOG(LogFlow, Error, TEXT("Failed to load BaseAssetParams: %s"), *BaseAssetParams.AssetPtr.ToString());
+		return;
+	}
+
+	IFlowNamedPropertiesSupplierInterface* NamedPropertiesSupplier = Cast<IFlowNamedPropertiesSupplierInterface>(GetDefaultEntryNode());
+	if (!NamedPropertiesSupplier)
+	{
+		UE_LOG(LogFlow, Error, TEXT("No NamedPropertiesSupplier (e.g., Start node) found in FlowAsset: %s"), *GetPathName());
+		return;
+	}
+
+	TArray<FFlowNamedDataPinProperty>& MutableStartNodeProperties = NamedPropertiesSupplier->GetMutableNamedProperties();
+	const EFlowReconcilePropertiesResult ReconcileResult =
+		BaseAssetParamsPtr->ReconcilePropertiesWithStartNode(AssetLastSavedTimestamp, this, MutableStartNodeProperties);
+
+	if (EFlowReconcilePropertiesResult_Classifiers::IsErrorResult(ReconcileResult))
+	{
+		UE_LOG(LogFlow, Error, TEXT("Failed to reconcile BaseAssetParams for %s: %s"),
+		       *BaseAssetParamsPtr->GetPathName(), *UEnum::GetDisplayValueAsText(ReconcileResult).ToString());
+	}
+}
+#endif
 
 void UFlowAsset::AddInstance(UFlowAsset* Instance)
 {
@@ -1039,9 +1070,10 @@ void UFlowAsset::AddInstance(UFlowAsset* Instance)
 int32 UFlowAsset::RemoveInstance(UFlowAsset* Instance)
 {
 #if WITH_EDITOR
-	if (InspectedInstance.IsValid() && InspectedInstance.Get() == Instance)
+	const UFlowAsset* InspectedInstancePtr = InspectedInstance.Get();
+	if (InspectedInstancePtr && InspectedInstancePtr == Instance)
 	{
-		SetInspectedInstance(NAME_None);
+		SetInspectedInstance(nullptr);
 	}
 #endif
 
@@ -1054,7 +1086,7 @@ void UFlowAsset::ClearInstances()
 #if WITH_EDITOR
 	if (InspectedInstance.IsValid())
 	{
-		SetInspectedInstance(NAME_None);
+		SetInspectedInstance(nullptr);
 	}
 #endif
 
@@ -1062,7 +1094,10 @@ void UFlowAsset::ClearInstances()
 	{
 		if (ActiveInstances.IsValidIndex(i) && ActiveInstances[i])
 		{
-			ActiveInstances[i]->FinishFlow(EFlowFinishPolicy::Keep);
+			// FinishFlowInstance override might already deinitialize the instance, removing it from ActiveInstances
+			UFlowAsset* Instance = ActiveInstances[i];
+			Instance->FinishFlowInstance(EFlowFinishPolicy::Keep);
+			Instance->DeinitializeInstance();
 		}
 	}
 
@@ -1070,53 +1105,55 @@ void UFlowAsset::ClearInstances()
 }
 
 #if WITH_EDITOR
-void UFlowAsset::GetInstanceDisplayNames(TArray<TSharedPtr<FName>>& OutDisplayNames) const
+void UFlowAsset::AddReplicaInstance(UFlowAsset* Instance)
 {
-	for (const UFlowAsset* Instance : ActiveInstances)
+	// Replicas destroyed without PreDestroyFromReplication, i.e. on ending PIE, leave empty entries
+	ReplicaInstances.RemoveAll([](const TWeakObjectPtr<UFlowAsset>& ReplicaInstance)
 	{
-		FString Name;
+		return !ReplicaInstance.IsValid();
+	});
 
-		if (const UWorld* World = Instance->GetFlowSubsystem()->GetWorld())
-		{
-			if (World->IsNetMode(NM_Client))
-			{
-				Name = Instance->GetDisplayName().ToString() + " (Client)";
-			}
-			else
-			{
-				Name = Instance->GetDisplayName().ToString() + " (Server)";
-			}
-		}
-		else
-		{
-			Name = Instance->GetDisplayName().ToString();			
-		}
-		
-		OutDisplayNames.Emplace(MakeShareable(new FName(Name)));
-	}
+	ReplicaInstances.Add(Instance);
+	BroadcastDebuggerRefresh();
 }
 
-void UFlowAsset::SetInspectedInstance(const FName& NewInspectedInstanceName)
+void UFlowAsset::RemoveReplicaInstance(UFlowAsset* Instance)
 {
-	if (NewInspectedInstanceName.IsNone())
+	const UFlowAsset* InspectedInstancePtr = InspectedInstance.Get();
+	if (InspectedInstancePtr && InspectedInstancePtr == Instance)
 	{
-		InspectedInstance = nullptr;
+		SetInspectedInstance(nullptr);
 	}
-	else
+
+	ReplicaInstances.Remove(Instance);
+	BroadcastDebuggerRefresh();
+}
+
+void UFlowAsset::SetInspectedInstance(TWeakObjectPtr<const UFlowAsset> NewInspectedInstance)
+{
+	if (const UFlowAsset* NewInspectedInstancePtr = NewInspectedInstance.Get())
 	{
-		for (UFlowAsset* ActiveInstance : ActiveInstances)
+		if (InspectedInstance == NewInspectedInstance)
 		{
-			if (ActiveInstance && ActiveInstance->GetDisplayName() == NewInspectedInstanceName)
-			{
-				if (!InspectedInstance.IsValid() || InspectedInstance != ActiveInstance)
-				{
-					InspectedInstance = ActiveInstance;
-				}
-				break;
-			}
+			// Nothing changed
+			return;
+		}
+
+		bool bIsNewInstancePresent = Algo::AnyOf(ActiveInstances, [NewInspectedInstancePtr](const UFlowAsset* ActiveInstance)
+		{
+			return ActiveInstance && ActiveInstance == NewInspectedInstancePtr;
+		}) || Algo::AnyOf(ReplicaInstances, [NewInspectedInstancePtr](const TWeakObjectPtr<UFlowAsset>& ReplicaInstance)
+		{
+			return ReplicaInstance.Get() == NewInspectedInstancePtr;
+		});
+
+		if (!ensureMsgf(bIsNewInstancePresent, TEXT("Trying to set %s as InspectedInstance, but it is not one of the ActiveInstances"), *NewInspectedInstancePtr->GetName()))
+		{
+			NewInspectedInstance = nullptr;
 		}
 	}
 
+	InspectedInstance = NewInspectedInstance;
 	BroadcastDebuggerRefresh();
 }
 
@@ -1131,50 +1168,95 @@ void UFlowAsset::BroadcastRuntimeMessageAdded(const TSharedRef<FTokenizedMessage
 }
 #endif // WITH_EDITOR
 
+bool UFlowAsset::CanBeInstanced(const UFlowAsset& InTemplateAsset, const UObject* InOwner) const
+{
+	// Called for the template and again for its new instance.
+	// Use the (this != &InTemplateAsset) comparison if you need to test the new instance.
+
+	if (GetDefault<UFlowSettings>()->bRejectFlowInstancesWithInvalidNodes)
+	{
+		for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
+		{
+			if (!IsValid(Node.Value))
+			{
+				UE_LOG(LogFlow, Error,
+					TEXT("Flow instance creation rejected an invalid node. Template: '%s', Asset: '%s', "
+						"Node GUID: '%s', Owner: '%s'. Repair and recook the graph; it will not execute."),
+					*InTemplateAsset.GetPathName(), *GetPathName(), *Node.Key.ToString(), *GetPathNameSafe(InOwner));
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
 void UFlowAsset::InitializeInstance(const TWeakObjectPtr<UObject> InOwner, UFlowAsset& InTemplateAsset)
 {
 	check(!IsInstanceInitialized());
 
 	Owner = InOwner;
 	TemplateAsset = &InTemplateAsset;
+	// UFlowSubsystem::CreateFlowInstance assigns the root first; callers that initialize directly become their own root.
+	if (!IsValid(OwningRootFlowInstance))
+	{
+		OwningRootFlowInstance = this;
+	}
+
+	// Initialize any customizable Policies before we instantiate nodes
+	InitializePreloadPolicy();
 
 	for (TPair<FGuid, TObjectPtr<UFlowNode>>& Node : Nodes)
 	{
-		UFlowNode* NewNodeInstance = NewObject<UFlowNode>(this, Node.Value->GetClass(), NAME_None, RF_Transient, Node.Value, false, nullptr);
-		Node.Value = NewNodeInstance;
-
-		if (UFlowNode_CustomInput* CustomInput = Cast<UFlowNode_CustomInput>(NewNodeInstance))
+		// Node can be null if its class has been removed.
+		if (IsValid(Node.Value))
 		{
-			if (!CustomInput->EventName.IsNone())
-			{
-				CustomInputNodes.Emplace(CustomInput);
-			}
-		}
+			UFlowNode* NewNodeInstance = NewObject<UFlowNode>(this, Node.Value->GetClass(), NAME_None, RF_Transient, Node.Value, false, nullptr);
+			Node.Value = NewNodeInstance;
 
-		NewNodeInstance->InitializeInstance();
+			if (UFlowNode_CustomInput* CustomInput = Cast<UFlowNode_CustomInput>(NewNodeInstance))
+			{
+				if (!CustomInput->GetEventName().IsNone())
+				{
+					CustomInputNodes.Emplace(CustomInput);
+				}
+			}
+
+			NewNodeInstance->InitializeInstance();
+		}
+		else
+		{
+			UE_LOG(LogFlow, Error, TEXT("Flow asset '%s' contains an invalid node for GUID '%s', node won't be instanced."), *InTemplateAsset.GetPathName(), *Node.Key.ToString());
+		}
 	}
 }
 
-void UFlowAsset::DeinitializeInstance()
+FName UFlowAsset::GetInstanceName() const
 {
-	if (IsInstanceInitialized())
+	return GetFName();
+}
+
+AActor* UFlowAsset::TryFindActorOwner() const
+{
+	UObject* OwnerObject = GetOwner();
+	if (!IsValid(OwnerObject))
 	{
-		for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
-		{
-			if (IsValid(Node.Value))
-			{
-				Node.Value->DeinitializeInstance();
-			}
-		}
-
-		const int32 ActiveInstancesLeft = TemplateAsset->RemoveInstance(this);
-		if (ActiveInstancesLeft == 0 && GetFlowSubsystem())
-		{
-			GetFlowSubsystem()->RemoveInstancedTemplate(TemplateAsset);
-		}
-
-		TemplateAsset = nullptr;
+		return nullptr;
 	}
+
+	// If the owner is already an Actor, return it directly
+	if (AActor* OwnerAsActor = Cast<AActor>(OwnerObject))
+	{
+		return OwnerAsActor;
+	}
+
+	// If the owner is a Component, return its owning Actor
+	if (const UActorComponent* OwnerAsComponent = Cast<UActorComponent>(OwnerObject))
+	{
+		return OwnerAsComponent->GetOwner();
+	}
+
+	return nullptr;
 }
 
 void UFlowAsset::PreStartFlow()
@@ -1187,7 +1269,7 @@ void UFlowAsset::PreStartFlow()
 	if (TemplateAsset->ActiveInstances.Num() == 1)
 	{
 		// this instance is the only active one, set it directly as Inspected Instance
-		TemplateAsset->SetInspectedInstance(GetDisplayName());
+		TemplateAsset->SetInspectedInstance(this);
 	}
 	else
 	{
@@ -1197,8 +1279,10 @@ void UFlowAsset::PreStartFlow()
 #endif
 }
 
-void UFlowAsset::StartFlow(IFlowDataPinValueSupplierInterface* DataPinValueSupplier)
+void UFlowAsset::StartFlow(IFlowDataPinValueSupplierInterface* DataPinValueSupplier, IFlowGraphOutputDataReceiverInterface* InOutputDataReceiver)
 {
+	InitializeOutputDataReceiverAndValues(InOutputDataReceiver);
+
 	PreStartFlow();
 
 	if (UFlowNode_Start* ConnectedEntryNode = GetDefaultEntryNode())
@@ -1214,9 +1298,121 @@ void UFlowAsset::StartFlow(IFlowDataPinValueSupplierInterface* DataPinValueSuppl
 	}
 }
 
-void UFlowAsset::FinishFlow(const EFlowFinishPolicy InFinishPolicy, const bool bRemoveInstance /*= true*/)
+bool UFlowAsset::HasStartedFlow() const
+{
+	return RecordedNodes.Num() > 0;
+}
+
+void UFlowAsset::InitializeOutputDataReceiverAndValues(IFlowGraphOutputDataReceiverInterface* InOutputDataReceiver)
+{
+	OutputDataReceiver = Cast<UObject>(InOutputDataReceiver);
+
+	// Initialize the live output store from the template asset's declarations
+	OutputDataPinValues.Values.Reset();
+
+	if (const UFlowAsset* Template = TemplateAsset.Get())
+	{
+		for (const FFlowNamedDataPinProperty& Declaration : Template->OutputDataPinDeclarations)
+		{
+			if (Declaration.IsValid())
+			{
+				OutputDataPinValues.Values.Add(Declaration.Name, Declaration.DataPinValue);
+			}
+			else
+			{
+				UE_LOG(LogFlow, Warning, TEXT("Invalid OutputDataPin %s"), *Declaration.Name.ToString());
+			}
+		}
+	}
+}
+
+void UFlowAsset::WriteOutputDataPinValue(const FName& PinName, const TInstancedStruct<FFlowDataPinValue>& Value)
+{
+	if (OutputDataPinValues.Values.Contains(PinName))
+	{
+		OutputDataPinValues.Values[PinName] = Value;
+	}
+	else
+	{
+		UE_LOG(LogFlow, Warning, TEXT("Could not find pin named %s in WriteOutputDataPinValue"), *PinName.ToString());
+	}
+}
+
+void UFlowAsset::FlushOutputDataPinValuesToReceiver() const
+{
+	if (IFlowGraphOutputDataReceiverInterface* Receiver = Cast<IFlowGraphOutputDataReceiverInterface>(OutputDataReceiver.Get()))
+	{
+		// Do an immediate push to the receiver
+		Receiver->ReceiveOutputDataSnapshot(OutputDataPinValues);
+	}
+}
+
+void UFlowAsset::FinishNode(UFlowNode* Node)
+{
+	if (ActiveNodes.Contains(Node))
+	{
+		ActiveNodes.Remove(Node);
+
+		// if graph reached Finish and this asset instance was created by SubGraph node
+		if (Node->CanFinishGraph())
+		{
+			// if there's receiver able to read Output Data Pins
+			if (IFlowGraphOutputDataReceiverInterface* Receiver = Cast<IFlowGraphOutputDataReceiverInterface>(OutputDataReceiver.Get()))
+			{
+				Receiver->ReceiveOutputDataSnapshot(OutputDataPinValues);
+			}
+
+			if (UFlowNode_SubGraph* OwningSubGraphNode = NodeOwningThisAssetInstance.Get())
+			{
+				OwningSubGraphNode->TriggerFirstOutput(true);
+				return;
+			}
+
+			// if this instance is a Root Flow, we need to deregister it from the subsystem first. This will
+			// finalize and deinitialize the root flow.
+			UObject* OwnerObject = Owner.Get();
+			UFlowSubsystem* FlowSubsystem = GetFlowSubsystem();
+			if (OwnerObject && FlowSubsystem)
+			{
+				const TSet<UFlowAsset*>& RootFlowInstances = FlowSubsystem->GetRootInstancesByOwner(OwnerObject);
+				if (RootFlowInstances.Contains(this))
+				{
+					FlowSubsystem->FinishAndDeinitializeRootFlow(OwnerObject, TemplateAsset, EFlowFinishPolicy::Keep);
+
+					return;
+				}
+			}
+
+			FinishFlowInstance(EFlowFinishPolicy::Keep);
+		}
+	}
+}
+
+void UFlowAsset::ResetNodes()
+{
+	for (UFlowNode* Node : RecordedNodes)
+	{
+		Node->ResetRecords();
+	}
+
+	RecordedNodes.Empty();
+}
+
+void UFlowAsset::FinishFlow(const EFlowFinishPolicy InFinishPolicy, const bool bRemoveInstance)
+{
+	FinishFlowInstance(InFinishPolicy);
+	
+	if (bRemoveInstance)
+	{
+		DeinitializeInstance();
+	}
+}
+
+void UFlowAsset::FinishFlowInstance(const EFlowFinishPolicy InFinishPolicy)
 {
 	FinishPolicy = InFinishPolicy;
+
+	CancelAndWarnForUnflushedDeferredTriggers();
 
 	// end execution of this asset and all of its nodes
 	for (UFlowNode* Node : ActiveNodes)
@@ -1224,35 +1420,68 @@ void UFlowAsset::FinishFlow(const EFlowFinishPolicy InFinishPolicy, const bool b
 		Node->Deactivate();
 	}
 	ActiveNodes.Empty();
+}
 
-	// flush preloaded content
-	for (UFlowNode* PreloadedNode : PreloadedNodes)
-	{
-		PreloadedNode->TriggerFlush();
-	}
-	PreloadedNodes.Empty();
+void UFlowAsset::DeinitializeInstance()
+{
+	// These should have been flushed in FinishFlowInstance()
+	check(DeferredTransitionScopes.IsEmpty());
 
-	// provides option to finish game-specific logic prior to removing asset instance 
-	if (bRemoveInstance)
+	if (IsInstanceInitialized())
 	{
-		DeinitializeInstance();
+		StopReplication();
+
+		for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
+		{
+			if (IsValid(Node.Value))
+			{
+				Node.Value->DeinitializeInstance();
+			}
+		}
+
+		const int32 ActiveInstancesLeft = TemplateAsset->RemoveInstance(this);
+		if (ActiveInstancesLeft == 0 && GetFlowSubsystem())
+		{
+			GetFlowSubsystem()->RemoveInstancedTemplate(TemplateAsset);
+		}
+
+		// Unregister this child flow as a user of all components tracked by the root's manager.
+		UFlowInjectComponentsManager* RootManager = FindComponentInjectionManagerInRootFlow();
+		if (IsValid(RootManager) && RootManager != ComponentInjector)
+		{
+			RootManager->UnregisterAllComponentUsers(*this);
+		}
+
+		// Shut down only our own manager, which may be distinct from the root's manager.
+		if (IsValid(ComponentInjector))
+		{
+			ComponentInjector->ShutdownRuntime();
+			ComponentInjector = nullptr;
+		}
+		OwningRootFlowInstance = nullptr;
+		TemplateAsset = nullptr;
 	}
 }
 
-bool UFlowAsset::HasStartedFlow() const
+ESubGraphFinishPolicy UFlowAsset::GetSubGraphFinishPolicy() const
 {
-	return RecordedNodes.Num() > 0;
+	return GetDefault<UFlowSettings>()->SubGraphFinishPolicy;
 }
 
-AActor* UFlowAsset::TryFindActorOwner() const
+UFlowSubsystem* UFlowAsset::GetFlowSubsystem() const
 {
-	const UActorComponent* OwnerAsComponent = Cast<UActorComponent>(GetOwner());
-	if (IsValid(OwnerAsComponent))
-	{
-		return Cast<AActor>(OwnerAsComponent->GetOwner());
-	}
+	return Cast<UFlowSubsystem>(GetOuter());
+}
 
-	return nullptr;
+UFlowNode_SubGraph* UFlowAsset::GetNodeOwningThisAssetInstance() const
+{
+	return NodeOwningThisAssetInstance.Get();
+}
+
+UFlowAsset* UFlowAsset::GetParentInstance() const
+{
+	const UFlowNode_SubGraph* OwningSubGraphNode = NodeOwningThisAssetInstance.Get();
+	return OwningSubGraphNode ? OwningSubGraphNode->GetFlowAsset() : nullptr;
 }
 
 TWeakObjectPtr<UFlowAsset> UFlowAsset::GetFlowInstance(UFlowNode_SubGraph* SubGraphNode) const
@@ -1260,24 +1489,355 @@ TWeakObjectPtr<UFlowAsset> UFlowAsset::GetFlowInstance(UFlowNode_SubGraph* SubGr
 	return ActiveSubGraphs.FindRef(SubGraphNode);
 }
 
-void UFlowAsset::TriggerCustomInput_FromSubGraph(UFlowNode_SubGraph* SubGraphNode, const FName& EventName) const
+UFlowAsset* UFlowAsset::GetOwningRootFlowInstance() const
 {
-	// NOTE (gtaylor) Custom Input nodes cannot currently add data pins (like Start or DefineProperties nodes can)
-	// but we may want to allow them to source parameters, so I am providing the subgraph node as the 
-	// IFlowDataPinValueSupplierInterface when triggering the node (even though it's not used at this time).
+	return OwningRootFlowInstance.Get();
+}
 
-	const TWeakObjectPtr<UFlowAsset> FlowInstance = ActiveSubGraphs.FindRef(SubGraphNode);
-	if (FlowInstance.IsValid())
+UFlowInjectComponentsManager* UFlowAsset::GetOrCreateComponentInjectionManager()
+{
+	if (!IsValid(ComponentInjector))
 	{
-		FlowInstance->TriggerCustomInput(EventName, SubGraphNode);
+		ComponentInjector = NewObject<UFlowInjectComponentsManager>(this);
+		ComponentInjector->InitializeRuntime();
 	}
+	return ComponentInjector;
+}
+
+UFlowInjectComponentsManager* UFlowAsset::GetOrCreateComponentInjectionManagerInRootFlow() const
+{
+	UFlowAsset* Root = GetOwningRootFlowInstance();
+	checkf(IsValid(Root), TEXT("Root component manager access requires a runtime Flow instance."));
+	return Root->GetOrCreateComponentInjectionManager();
+}
+
+UFlowInjectComponentsManager* UFlowAsset::FindComponentInjectionManager() const
+{
+	return IsValid(ComponentInjector) ? ComponentInjector.Get() : nullptr;
+}
+
+UFlowInjectComponentsManager* UFlowAsset::FindComponentInjectionManagerInRootFlow() const
+{
+	const UFlowAsset* Root = GetOwningRootFlowInstance();
+	return IsValid(Root) ? Root->FindComponentInjectionManager() : nullptr;
+}
+
+void UFlowAsset::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+#if WITH_PUSH_MODEL
+	FDoRepLifetimeParams InitialOnlyParams;
+	InitialOnlyParams.bIsPushBased = true;
+	InitialOnlyParams.Condition = COND_InitialOnly;
+
+	DOREPLIFETIME_WITH_PARAMS_FAST(ThisClass, TemplateAsset, InitialOnlyParams);
+	DOREPLIFETIME_WITH_PARAMS_FAST(ThisClass, Owner, InitialOnlyParams);
+	DOREPLIFETIME_WITH_PARAMS_FAST(ThisClass, ReplicatedParentInstance, InitialOnlyParams);
+	DOREPLIFETIME_WITH_PARAMS_FAST(ThisClass, OwningSubGraphNodeGuid, InitialOnlyParams);
+
+	FDoRepLifetimeParams Params;
+	Params.bIsPushBased = true;
+
+	DOREPLIFETIME_WITH_PARAMS_FAST(ThisClass, ReplicatedNodeStates, Params);
+#else
+	DOREPLIFETIME_CONDITION(ThisClass, TemplateAsset, COND_InitialOnly);
+	DOREPLIFETIME_CONDITION(ThisClass, Owner, COND_InitialOnly);
+	DOREPLIFETIME_CONDITION(ThisClass, ReplicatedParentInstance, COND_InitialOnly);
+	DOREPLIFETIME_CONDITION(ThisClass, OwningSubGraphNodeGuid, COND_InitialOnly);
+
+	DOREPLIFETIME(ThisClass, ReplicatedNodeStates);
+#endif
+}
+
+void UFlowAsset::PostInitProperties()
+{
+	Super::PostInitProperties();
+
+	// Instances copy this pointer from their template
+	ReplicatedNodeStates.OwningAsset = this;
+}
+
+void UFlowAsset::PreDestroyFromReplication()
+{
+	// The last state sent by the server in the same frame as removing this instance might not arrive
+	for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
+	{
+		if (IsValid(Node.Value) && Node.Value->GetActivationState() == EFlowNodeState::Active)
+		{
+			Node.Value->ActivationState = EFlowNodeState::Completed;
+			Node.Value->OnRep_ActivationState(EFlowNodeState::Active);
+		}
+	}
+
+	if (UFlowAsset* ParentInstance = ReplicatedParentInstance.Get())
+	{
+		// Replica of the next run of the same SubGraph node might be linked already
+		if (ParentInstance->ActiveSubGraphs.FindRef(NodeOwningThisAssetInstance).Get() == this)
+		{
+			ParentInstance->ActiveSubGraphs.Remove(NodeOwningThisAssetInstance);
+		}
+	}
+
+#if WITH_EDITOR
+	if (bReplicaInitialized && IsValid(TemplateAsset))
+	{
+		TemplateAsset->RemoveReplicaInstance(this);
+	}
+#endif
+
+	Super::PreDestroyFromReplication();
+}
+
+bool UFlowAsset::ShouldReplicate() const
+{
+	return GetDefault<UFlowSettings>()->bReplicateFlowInstances && bReplicateInstances;
+}
+
+void UFlowAsset::StartReplication()
+{
+	const UFlowNode_SubGraph* OwningSubGraphNode = NodeOwningThisAssetInstance.Get();
+	UFlowAsset* ParentInstance = OwningSubGraphNode ? OwningSubGraphNode->GetFlowAsset() : nullptr;
+
+	// Clients link the replica of a SubGraph instance to the replica of its parent
+	const bool bParentReplicates = ParentInstance == nullptr || ParentInstance->bReplicatedToClients;
+
+	if (ShouldReplicate() && !bReplicatedToClients && bParentReplicates)
+	{
+		UObject* OwnerObject = Owner.Get();
+		if (AActor* OwnerActor = Cast<AActor>(OwnerObject))
+		{
+			if (OwnerActor->GetIsReplicated() && (OwnerActor->IsNetMode(NM_DedicatedServer) || OwnerActor->IsNetMode(NM_ListenServer)))
+			{
+				if (OwnerActor->IsUsingRegisteredSubObjectList())
+				{
+					OwnerActor->AddReplicatedSubObject(this);
+					bReplicatedToClients = true;
+				}
+				else
+				{
+					UE_LOG(LogFlow, Warning, TEXT("%s won't replicate, since its Owner %s doesn't use the registered subobject list."), *GetName(), *OwnerActor->GetName());
+				}
+			}
+		}
+		else if (UActorComponent* OwnerComponent = Cast<UActorComponent>(OwnerObject))
+		{
+			if (OwnerComponent->GetIsReplicated() && (OwnerComponent->IsNetMode(NM_DedicatedServer) || OwnerComponent->IsNetMode(NM_ListenServer)))
+			{
+				if (OwnerComponent->IsUsingRegisteredSubObjectList())
+				{
+					OwnerComponent->AddReplicatedSubObject(this);
+					bReplicatedToClients = true;
+				}
+				else
+				{
+					UE_LOG(LogFlow, Warning, TEXT("%s won't replicate, since its Owner %s doesn't use the registered subobject list."), *GetName(), *OwnerComponent->GetName());
+				}
+			}
+		}
+
+		if (bReplicatedToClients)
+		{
+			if (ParentInstance)
+			{
+				ReplicatedParentInstance = ParentInstance;
+				OwningSubGraphNodeGuid = OwningSubGraphNode->GetGuid();
+			}
+
+			for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
+			{
+				if (IsValid(Node.Value))
+				{
+					Node.Value->bHasReplicatedProperties = Node.Value->ShouldReplicateProperties() && FlowNodeReplication::HasReplicatedProperties(*Node.Value);
+				}
+			}
+
+#if WITH_PUSH_MODEL
+			MARK_PROPERTY_DIRTY_FROM_NAME(UFlowAsset, TemplateAsset, this);
+			MARK_PROPERTY_DIRTY_FROM_NAME(UFlowAsset, Owner, this);
+			MARK_PROPERTY_DIRTY_FROM_NAME(UFlowAsset, ReplicatedParentInstance, this);
+			MARK_PROPERTY_DIRTY_FROM_NAME(UFlowAsset, OwningSubGraphNodeGuid, this);
+#endif
+		}
+	}
+}
+
+void UFlowAsset::StopReplication()
+{
+	if (bReplicatedToClients)
+	{
+		UObject* OwnerObject = Owner.Get();
+		if (AActor* OwnerActor = Cast<AActor>(OwnerObject))
+		{
+			OwnerActor->DestroyReplicatedSubObjectOnRemotePeers(this);
+		}
+		else if (UActorComponent* OwnerComponent = Cast<UActorComponent>(OwnerObject))
+		{
+			OwnerComponent->DestroyReplicatedSubObjectOnRemotePeers(this);
+		}
+
+		bReplicatedToClients = false;
+	}
+}
+
+void UFlowAsset::OnRep_TemplateAsset()
+{
+	if (!bReplicaInitialized && IsValid(TemplateAsset))
+	{
+		bReplicaInitialized = true;
+
+#if WITH_EDITOR
+		TemplateAsset->AddReplicaInstance(this);
+#endif
+
+		LinkReplicaToParent();
+
+		for (const TWeakObjectPtr<UFlowAsset>& ChildInstance : ReplicaChildrenAwaitingTemplate)
+		{
+			if (UFlowAsset* Child = ChildInstance.Get())
+			{
+				Child->LinkReplicaToParent();
+			}
+		}
+		ReplicaChildrenAwaitingTemplate.Empty();
+
+		for (const FFlowNodeReplicatedState& Item : ReplicatedNodeStates.Items)
+		{
+			ApplyReplicatedNodeState(Item);
+		}
+	}
+}
+
+void UFlowAsset::OnRep_ReplicatedParentInstance()
+{
+	LinkReplicaToParent();
+}
+
+void UFlowAsset::LinkReplicaToParent()
+{
+	if (!NodeOwningThisAssetInstance.IsValid())
+	{
+		if (UFlowAsset* ParentInstance = ReplicatedParentInstance.Get())
+		{
+			// The SubGraph node of the parent can be created only from its TemplateAsset
+			if (ParentInstance->bReplicaInitialized)
+			{
+				if (UFlowNode_SubGraph* SubGraphNode = Cast<UFlowNode_SubGraph>(ParentInstance->GetOrCreateReplicaNode(OwningSubGraphNodeGuid)))
+				{
+					NodeOwningThisAssetInstance = SubGraphNode;
+					ParentInstance->ActiveSubGraphs.Add(SubGraphNode, this);
+				}
+			}
+			else
+			{
+				ParentInstance->ReplicaChildrenAwaitingTemplate.AddUnique(this);
+			}
+		}
+	}
+}
+
+UFlowNode* UFlowAsset::GetOrCreateReplicaNode(const FGuid& NodeGuid)
+{
+	UFlowNode* Node = Nodes.FindRef(NodeGuid);
+
+	if (Node == nullptr && IsValid(TemplateAsset))
+	{
+		// Node can be null if its class has been removed.
+		UFlowNode* TemplateNode = TemplateAsset->Nodes.FindRef(NodeGuid);
+		if (IsValid(TemplateNode))
+		{
+			Node = NewObject<UFlowNode>(this, TemplateNode->GetClass(), NAME_None, RF_Transient, TemplateNode, false, nullptr);
+			Nodes.Add(NodeGuid, Node);
+
+			Node->InitializeReplica();
+		}
+	}
+
+	return Node;
+}
+
+void UFlowAsset::WriteReplicatedNodeState(UFlowNode& Node)
+{
+	if (bReplicatedToClients && Node.bHasReplicatedProperties)
+	{
+		const FGuid& NodeGuid = Node.GetGuid();
+		FFlowNodeReplicatedState* Item = ReplicatedNodeStates.Items.FindByPredicate([&NodeGuid](const FFlowNodeReplicatedState& Existing)
+		{
+			return Existing.NodeGuid == NodeGuid;
+		});
+
+		if (Item == nullptr)
+		{
+			Item = &ReplicatedNodeStates.Items.AddDefaulted_GetRef();
+			Item->NodeGuid = NodeGuid;
+		}
+
+		FlowNodeReplication::WriteReplicatedProperties(Node, Item->CustomData);
+
+		// Legacy replication and Iris both limit the number of replicated array elements to uint16
+		if (Item->CustomData.Num() > MAX_uint16)
+		{
+			UE_LOG(LogFlow, Error, TEXT("Replicated properties of node %s in %s take %d bytes, above the limit of %d bytes. Clients won't receive them."), *Node.GetName(), *GetName(), Item->CustomData.Num(), MAX_uint16);
+		}
+
+		ReplicatedNodeStates.MarkItemDirty(*Item);
+#if WITH_PUSH_MODEL
+		MARK_PROPERTY_DIRTY_FROM_NAME(UFlowAsset, ReplicatedNodeStates, this);
+#endif
+	}
+}
+
+void UFlowAsset::ApplyReplicatedNodeState(const FFlowNodeReplicatedState& Item)
+{
+	// States received before TemplateAsset are applied by OnRep_TemplateAsset
+	if (bReplicaInitialized)
+	{
+		if (UFlowNode* Node = GetOrCreateReplicaNode(Item.NodeGuid))
+		{
+			FlowNodeReplication::ReadReplicatedProperties(*Node, Item.CustomData);
+		}
+	}
+}
+
+void UFlowAsset::InitializePreloadPolicy()
+{
+	if (PreloadPolicy.IsValid())
+	{
+		// use per-class policy
+		PreloadPolicy.InitializeAsScriptStruct(PreloadPolicy.GetScriptStruct(), PreloadPolicy.GetMemory());
+	}
+	else
+	{
+		// fallback to project's default policy
+		const FInstancedStruct& DefaultPolicy = GetDefault<UFlowSettings>()->PreloadPolicy;
+		if (ensure(DefaultPolicy.IsValid()))
+		{
+			PreloadPolicy.InitializeAsScriptStruct(DefaultPolicy.GetScriptStruct(), DefaultPolicy.GetMemory());
+		}
+	}
+
+	ensureAlwaysMsgf(PreloadPolicy.IsValid(), TEXT("There's no valid Preload Policy set in the project!"));
+}
+
+void UFlowAsset::EnsurePreloadPolicyInitialized()
+{
+	if (!PreloadPolicy.IsValid())
+	{
+		InitializePreloadPolicy();
+	}
+}
+
+const FFlowPreloadPolicy& UFlowAsset::GetPreloadPolicy() const
+{
+	checkf(PreloadPolicy.IsValid(), TEXT("PreloadPolicy must be initialized prior to calling GetPreloadPolicy()"));
+	return PreloadPolicy.Get();
 }
 
 void UFlowAsset::TriggerCustomInput(const FName& EventName, IFlowDataPinValueSupplierInterface* DataPinValueSupplier)
 {
 	for (UFlowNode_CustomInput* CustomInputNode : CustomInputNodes)
 	{
-		if (CustomInputNode->EventName == EventName)
+		if (CustomInputNode->GetEventName() == EventName)
 		{
 			RecordedNodes.Add(CustomInputNode);
 
@@ -1295,12 +1855,24 @@ void UFlowAsset::TriggerCustomInput(const FName& EventName, IFlowDataPinValueSup
 	}
 }
 
+void UFlowAsset::TriggerCustomInput_FromSubGraph(UFlowNode_SubGraph* SubGraphNode, const FName& EventName) const
+{
+	// NOTE (gtaylor) Custom Input nodes cannot currently add data pins (like Start or DefineProperties nodes can)
+	// but we may want to allow them to source parameters, so I am providing the subgraph node as the 
+	// IFlowDataPinValueSupplierInterface when triggering the node (even though it's not used at this time).
+
+	if (UFlowAsset* FlowInstance = ActiveSubGraphs.FindRef(SubGraphNode).Get())
+	{
+		FlowInstance->TriggerCustomInput(EventName, SubGraphNode);
+	}
+}
+
 void UFlowAsset::TriggerCustomOutput(const FName& EventName)
 {
-	if (NodeOwningThisAssetInstance.IsValid())
+	if (UFlowNode_SubGraph* OwningSubGraphNode = NodeOwningThisAssetInstance.Get())
 	{
 		// it's a SubGraph
-		NodeOwningThisAssetInstance->TriggerOutput(EventName);
+		OwningSubGraphNode->TriggerOutput(EventName);
 	}
 	else
 	{
@@ -1312,7 +1884,29 @@ void UFlowAsset::TriggerCustomOutput(const FName& EventName)
 	}
 }
 
-void UFlowAsset::TriggerInput(const FGuid& NodeGuid, const FName& PinName)
+void UFlowAsset::TriggerInput(const FGuid& NodeGuid, const FName& PinName, const FConnectedPin& FromPin)
+{
+	if (ShouldDeferTriggers())
+	{
+		// Defer only if we have an open the top scope
+		if (!DeferredTransitionScopes.IsEmpty() && DeferredTransitionScopes.Top()->IsOpen())
+		{
+			EnqueueDeferredTrigger(NodeGuid, PinName, FromPin);
+		}
+		else
+		{
+			const TSharedPtr<FFlowDeferredTransitionScope> CurrentScope = PushDeferredTransitionScope();
+			TriggerInputDirect(NodeGuid, PinName, FromPin);
+			PopDeferredTransitionScope(CurrentScope);
+		}
+	}
+	else
+	{
+		TriggerInputDirect(NodeGuid, PinName, FromPin);
+	}
+}
+
+void UFlowAsset::TriggerInputDirect(const FGuid& NodeGuid, const FName& PinName, const FConnectedPin& FromPin)
 {
 	if (UFlowNode* Node = Nodes.FindRef(NodeGuid))
 	{
@@ -1326,67 +1920,133 @@ void UFlowAsset::TriggerInput(const FGuid& NodeGuid, const FName& PinName)
 	}
 }
 
-void UFlowAsset::FinishNode(UFlowNode* Node)
+bool UFlowAsset::ShouldDeferTriggers() const
 {
-	if (ActiveNodes.Contains(Node))
-	{
-		ActiveNodes.Remove(Node);
+	return GetDefault<UFlowSettings>()->bDeferTriggeredOutputsWhileTriggering;
+}
 
-		// if graph reached Finish and this asset instance was created by SubGraph node
-		if (Node->CanFinishGraph())
+void UFlowAsset::EnqueueDeferredTrigger(const FGuid& NodeGuid, const FName& PinName, const FConnectedPin& FromPin)
+{
+	// TriggerInput() is the only caller, and only enqueues while the top scope is open
+	check(!DeferredTransitionScopes.IsEmpty() && DeferredTransitionScopes.Top()->IsOpen());
+
+	// Always enqueue to the current innermost (top) scope
+	DeferredTransitionScopes.Top()->EnqueueDeferredTrigger(FFlowDeferredTriggerInput{NodeGuid, PinName, FromPin});
+}
+
+TSharedPtr<FFlowDeferredTransitionScope> UFlowAsset::PushDeferredTransitionScope()
+{
+	// Close the former top scope (if any)
+	if (!DeferredTransitionScopes.IsEmpty())
+	{
+		const TSharedPtr<FFlowDeferredTransitionScope>& FormerTop = DeferredTransitionScopes.Top();
+		FormerTop->CloseScope();
+	}
+
+	// Push a fresh open scope
+	return DeferredTransitionScopes.Add_GetRef(MakeShared<FFlowDeferredTransitionScope>());
+}
+
+void UFlowAsset::PopDeferredTransitionScope(const TSharedPtr<FFlowDeferredTransitionScope>& Scope)
+{
+	TryFlushAndRemoveDeferredTransitionScope(Scope);
+}
+
+bool UFlowAsset::TryFlushAndRemoveDeferredTransitionScope(const TSharedPtr<FFlowDeferredTransitionScope>& ScopeToFlush)
+{
+	if (!ScopeToFlush->TryFlushDeferredTriggers(*this))
+	{
+		return false;
+	}
+
+	// Remove the exact instance we were holding (handles nested push/pop cases)
+	DeferredTransitionScopes.RemoveSingle(ScopeToFlush);
+	return true;
+}
+
+bool UFlowAsset::TryFlushAllDeferredTriggerScopes()
+{
+	while (const TSharedPtr<FFlowDeferredTransitionScope> TopScope = GetTopDeferredTransitionScope())
+	{
+		if (!TryFlushAndRemoveDeferredTransitionScope(TopScope))
 		{
-			if (NodeOwningThisAssetInstance.IsValid())
-			{
-				NodeOwningThisAssetInstance.Get()->TriggerFirstOutput(true);
-
-				return;
-			}
-
-			// if this instance is a Root Flow, we need to deregister it from the subsystem first
-			if (Owner.IsValid())
-			{
-				const TSet<UFlowAsset*>& RootFlowInstances = GetFlowSubsystem()->GetRootInstancesByOwner(Owner.Get());
-				if (RootFlowInstances.Contains(this))
-				{
-					GetFlowSubsystem()->FinishRootFlow(Owner.Get(), TemplateAsset, EFlowFinishPolicy::Keep);
-
-					return;
-				}
-			}
-
-			FinishFlow(EFlowFinishPolicy::Keep);
+			break;
 		}
+
+		// Keep flushing until the stack is empty
 	}
+
+	check(DeferredTransitionScopes.IsEmpty());
+
+	return DeferredTransitionScopes.IsEmpty();
 }
 
-void UFlowAsset::ResetNodes()
+void UFlowAsset::ClearAllDeferredTriggerScopes()
 {
-	for (UFlowNode* Node : RecordedNodes)
+	DeferredTransitionScopes.Reset();
+}
+
+void UFlowAsset::CancelAndWarnForUnflushedDeferredTriggers()
+{
+	// Aggressively drop any pending deferred triggers — graph is done
+	// In normal execution these should have been flushed via PopDeferredTransitionScope() in TriggerInputDirect
+	// Remaining scopes here usually mean:
+	//   - early/abnormal termination (e.g. FinishFlowInstance called from unexpected place)
+	//   - exception/early return before Pop
+	//   - forced deinitialization during active execution (e.g. PIE stop, subsystem cleanup)
+	if (!DeferredTransitionScopes.IsEmpty())
 	{
-		Node->ResetRecords();
+		int32 TotalDroppedTriggers = 0;
+
+		for (const TSharedPtr<FFlowDeferredTransitionScope>& ScopePtr : DeferredTransitionScopes)
+		{
+			if (!ScopePtr.IsValid())
+			{
+				continue;
+			}
+
+			const TArray<FFlowDeferredTriggerInput>& Triggers = ScopePtr->GetDeferredTriggers();
+
+			if (TotalDroppedTriggers == 0 && !Triggers.IsEmpty())
+			{
+				UE_LOG(LogFlow, Warning, TEXT("FlowAsset '%s' is finishing with %d lingering deferred transition scope(s) — dropping them. "
+					"This is usually unexpected and may indicate a bug or abnormal termination."),
+				    *GetName(), DeferredTransitionScopes.Num());
+			}
+
+			TotalDroppedTriggers += Triggers.Num();
+
+			for (const FFlowDeferredTriggerInput& Trigger : Triggers)
+			{
+				const UFlowNode* ToNode = GetNode(Trigger.NodeGuid);
+				const UFlowNode* FromNode = Trigger.FromPin.NodeGuid.IsValid() ? GetNode(Trigger.FromPin.NodeGuid) : nullptr;
+
+				const FString ToNodeName = ToNode ? ToNode->GetName() : TEXT("<null/destroyed>");
+				const FString FromNodeName = FromNode ? FromNode->GetName() : TEXT("<null/destroyed>");
+
+				UE_LOG(LogFlow, Error,
+				       TEXT("  → Dropped deferred trigger:\n")
+				       TEXT("      To Node: %s (%s)\n")
+				       TEXT("      To Pin:  %s\n")
+				       TEXT("      From Node: %s (%s)\n")
+				       TEXT("      From Pin:  %s"),
+				       *ToNodeName,
+				       *Trigger.NodeGuid.ToString(),
+				       *Trigger.PinName.ToString(),
+				       *FromNodeName,
+				       *Trigger.FromPin.NodeGuid.ToString(),
+				       *Trigger.FromPin.PinName.ToString()
+				);
+			}
+		}
+
+		ClearAllDeferredTriggerScopes();
 	}
-
-	RecordedNodes.Empty();
 }
 
-UFlowSubsystem* UFlowAsset::GetFlowSubsystem() const
+TSharedPtr<FFlowDeferredTransitionScope> UFlowAsset::GetTopDeferredTransitionScope() const
 {
-	return Cast<UFlowSubsystem>(GetOuter());
-}
-
-FName UFlowAsset::GetDisplayName() const
-{
-	return GetFName();
-}
-
-UFlowNode_SubGraph* UFlowAsset::GetNodeOwningThisAssetInstance() const
-{
-	return NodeOwningThisAssetInstance.Get();
-}
-
-UFlowAsset* UFlowAsset::GetParentInstance() const
-{
-	return NodeOwningThisAssetInstance.IsValid() ? NodeOwningThisAssetInstance.Get()->GetFlowAsset() : nullptr;
+	return !DeferredTransitionScopes.IsEmpty() ? DeferredTransitionScopes.Top() : nullptr;
 }
 
 FFlowAssetSaveData UFlowAsset::SaveInstance(TArray<FFlowAssetSaveData>& SavedFlowInstances)
@@ -1399,17 +2059,15 @@ FFlowAssetSaveData UFlowAsset::SaveInstance(TArray<FFlowAssetSaveData>& SavedFlo
 	OnSave();
 
 	// iterate nodes
-	TArray<UFlowNode*> NodesInExecutionOrder;
-	GetNodesInExecutionOrder<UFlowNode>(GetDefaultEntryNode(), NodesInExecutionOrder);
+	TArray<UFlowNode*> NodesInExecutionOrder = GatherNodesConnectedToAllInputs();
 	for (UFlowNode* Node : NodesInExecutionOrder)
 	{
-		if (Node && Node->ActivationState == EFlowNodeState::Active)
+		if (Node && Node->ShouldSave())
 		{
 			// iterate SubGraphs
 			if (UFlowNode_SubGraph* SubGraphNode = Cast<UFlowNode_SubGraph>(Node))
 			{
-				const TWeakObjectPtr<UFlowAsset> SubFlowInstance = GetFlowInstance(SubGraphNode);
-				if (SubFlowInstance.IsValid())
+				if (UFlowAsset* SubFlowInstance = GetFlowInstance(SubGraphNode).Get())
 				{
 					const FFlowAssetSaveData SubAssetRecord = SubFlowInstance->SaveInstance(SavedFlowInstances);
 					SubGraphNode->SavedAssetInstanceName = SubAssetRecord.InstanceName;
@@ -1476,45 +2134,31 @@ void UFlowAsset::OnLoad_Implementation()
 {
 }
 
-bool UFlowAsset::IsBoundToWorld_Implementation()
+bool UFlowAsset::IsBoundToWorld_Implementation() const
 {
 	return bWorldBound;
 }
 
 #if WITH_EDITOR
+
 void UFlowAsset::LogError(const FString& MessageToLog, const UFlowNodeBase* Node) const
 {
-	// this is runtime log which is should be only called on runtime instances of asset
-	if (TemplateAsset)
-	{
-		UE_LOG(LogFlow, Log, TEXT("Attempted to use Runtime Log on asset instance %s"), *MessageToLog);
-	}
-
-	if (RuntimeLog.Get())
-	{
-		const TSharedRef<FTokenizedMessage> TokenizedMessage = RuntimeLog.Get()->Error(*MessageToLog, Node);
-		BroadcastRuntimeMessageAdded(TokenizedMessage);
-	}
+	LogRuntimeMessage(EMessageSeverity::Error, MessageToLog, Node);
 }
 
 void UFlowAsset::LogWarning(const FString& MessageToLog, const UFlowNodeBase* Node) const
 {
-	// this is runtime log which is should be only called on runtime instances of asset
-	if (TemplateAsset)
-	{
-		UE_LOG(LogFlow, Log, TEXT("Attempted to use Runtime Log on asset instance %s"), *MessageToLog);
-	}
-
-	if (RuntimeLog.Get())
-	{
-		const TSharedRef<FTokenizedMessage> TokenizedMessage = RuntimeLog.Get()->Warning(*MessageToLog, Node);
-		BroadcastRuntimeMessageAdded(TokenizedMessage);
-	}
+	LogRuntimeMessage(EMessageSeverity::Warning, MessageToLog, Node);
 }
 
 void UFlowAsset::LogNote(const FString& MessageToLog, const UFlowNodeBase* Node) const
 {
-	// this is runtime log which is should be only called on runtime instances of asset
+	LogRuntimeMessage(EMessageSeverity::Info, MessageToLog, Node);
+}
+
+void UFlowAsset::LogRuntimeMessage(EMessageSeverity::Type Severity, const FString& MessageToLog, const UFlowNodeBase* Node) const
+{
+	// this is runtime log which should only be called on runtime instances of asset
 	if (TemplateAsset)
 	{
 		UE_LOG(LogFlow, Log, TEXT("Attempted to use Runtime Log on asset instance %s"), *MessageToLog);
@@ -1522,48 +2166,23 @@ void UFlowAsset::LogNote(const FString& MessageToLog, const UFlowNodeBase* Node)
 
 	if (RuntimeLog.Get())
 	{
-		const TSharedRef<FTokenizedMessage> TokenizedMessage = RuntimeLog.Get()->Note(*MessageToLog, Node);
-		BroadcastRuntimeMessageAdded(TokenizedMessage);
-	}
-}
-#endif
-
-#if WITH_EDITOR
-bool FFlowHarvestDataPinsWorkingData::DidPinNameToBoundPropertyNameMapChange() const
-{
-	if (PinNameToBoundPropertyNameMapPrev.Num() != PinNameToBoundPropertyNameMapNext.Num())
-	{
-		return true;
-	}
-
-	for (const auto& KV : PinNameToBoundPropertyNameMapPrev)
-	{
-		const FName& PinNameFromPrev = KV.Key;
-		const FName& PropertyNameFromPrev = KV.Value;
-
-		const FName* FoundPropertyNameInNext = PinNameToBoundPropertyNameMapNext.Find(PinNameFromPrev);
-		if (!FoundPropertyNameInNext)
+		TSharedPtr<FTokenizedMessage> TokenizedMessage = nullptr;
+		switch (Severity)
 		{
-			return true;
+		case EMessageSeverity::Error:
+			TokenizedMessage = RuntimeLog.Get()->Error(*MessageToLog, Node);
+			break;
+
+		case EMessageSeverity::Warning:
+			TokenizedMessage = RuntimeLog.Get()->Warning(*MessageToLog, Node);
+			break;
+
+		default:
+			TokenizedMessage = RuntimeLog.Get()->Note(*MessageToLog, Node);
+			break;
 		}
 
-		if (*FoundPropertyNameInNext != PropertyNameFromPrev)
-		{
-			return true;
-		}
+		BroadcastRuntimeMessageAdded(TokenizedMessage.ToSharedRef());
 	}
-
-	return false;
 }
-
-bool FFlowHarvestDataPinsWorkingData::DidAutoInputDataPinsChange() const
-{
-	return !FFlowPin::ArePinArraysMatchingNamesAndTypes(AutoInputDataPinsPrev, AutoInputDataPinsNext);
-}
-
-bool FFlowHarvestDataPinsWorkingData::DidAutoOutputDataPinsChange() const
-{
-	return !FFlowPin::ArePinArraysMatchingNamesAndTypes(AutoOutputDataPinsPrev, AutoOutputDataPinsNext);
-}
-
 #endif

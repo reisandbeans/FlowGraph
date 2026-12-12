@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "Containers/Array.h"
@@ -20,132 +19,209 @@
 #include "UObject/WeakObjectPtrTemplates.h"
 #include "Widgets/DeclarativeSyntaxSupport.h"
 #include "Widgets/SCompoundWidget.h"
+#include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Views/STableViewBase.h"
 #include "Widgets/Views/STreeView.h"
+
+#include "Find/FlowSearch.h"
+#include "FindInFlowEnums.h"
 
 class ITableRow;
 class SWidget;
 class UFlowGraphNode;
 class UEdGraphNode;
+class UFlowAsset;
+class UFlowNodeBase;
 
-/** Item that matched the search results */
+/**
+ * Item that matched the search results.
+  */
 class FFindInFlowResult
 {
-public: 
-	/** Create a root (or only text) result */
-	FFindInFlowResult(const FString& InValue);
-	
-	/** Create a flow node result */
-	FFindInFlowResult(const FString& InValue, TSharedPtr<FFindInFlowResult>& InParent, UEdGraphNode* InNode, bool bInIsSubGraphNode = false);
+public:
+	/*Create a root (or only text) result. */
+	explicit FFindInFlowResult(const FString& InValue, UFlowAsset* InOwningFlowAsset = nullptr);
 
-	/** Called when user clicks on the search item */
-	FReply OnClick(TWeakPtr<class FFlowAssetEditor> FlowAssetEditor,  TSharedPtr<FFindInFlowResult> Root);
-	
-	/** Called when user double clicks on the search item */
-	FReply OnDoubleClick(TSharedPtr<FFindInFlowResult> Root) const;
+	/* Create a flow node result. */
+	FFindInFlowResult(const FString& InValue, const TSharedPtr<FFindInFlowResult>& InParent, UEdGraphNode* InNode, bool bInIsSubGraphNode = false, UFlowAsset* InOwningFlowAsset = nullptr);
 
-	/** Create an icon to represent the result */
-	TSharedRef<SWidget>	CreateIcon() const;
+	/* Called when user clicks on the search item. */
+	FReply OnClick(TWeakPtr<class FFlowAssetEditor> FlowAssetEditorPtr) const;
 
-	/** Gets the description on flow node if any */
+	/* Called when user double-clicks on the search item. */
+	FReply OnDoubleClick() const;
+
+	/* Create an icon to represent the result. */
+	static TSharedRef<SWidget> CreateIcon();
+
+	/* Gets the description on flow node if any. */
 	FString GetDescriptionText() const;
 
-	/** Gets the comment on this node if any */
+	/* Gets the comment on this node if any. */
 	FString GetCommentText() const;
 
-	/** Gets the node type */
+	/* Gets the node type. */
 	FString GetNodeTypeText() const;
 
-	/** Gets the node tool tip */
+	/* Gets the node tool tip. */
 	FText GetToolTipText() const;
 
-	/** Any children listed under this flow node (decorators and services) */
+	/* Returns a snippet of the matched property/value for tooltip. */
+	FText GetMatchedSnippet() const;
+
+	/* Human-readable list of categories this result matched in. */
+	FText GetMatchedCategoriesText() const;
+
+	/* Any children listed under this flow node (decorators, services, addons, subnodes). */
 	TArray< TSharedPtr<FFindInFlowResult> > Children;
 
-	/** The string value for this result */
+	/* The string value for this result. */
 	FString Value;
 
-	/** The graph node that this search result refers to */
+	/* Stores a snippet of the matched property/value (e.g. "Damage:50"). */
+	FString MatchedPropertySnippet;
+
+	/* Which search categories actually produced a hit for this item. */
+	EFlowSearchFlags MatchedFlags = EFlowSearchFlags::None;
+
+	/* The graph node that this search result refers to. */
 	TWeakObjectPtr<UEdGraphNode> GraphNode;
 
-	/** Search result parent */
+	/* The owning flow asset for this result. */
+	TWeakObjectPtr<UFlowAsset> OwningFlowAsset;
+
+	/* Search result parent. */
 	TWeakPtr<FFindInFlowResult> Parent;
 
-	/** Whether this item is a subgraph node */
+	/* Whether this item is a subgraph node. */
 	bool bIsSubGraphNode = false;
 };
 
-/** Widget for searching for (Flow nodes) across focused FlowNodes */
+struct FFindInFlowAllResults
+{
+	typedef TSharedPtr<FFindInFlowResult> FSearchResult;
+
+	/* we need to keep a handle on the root result, because it won't show up in the tree. */
+	FSearchResult RootSearchResult;
+
+	/* This buffer stores the currently displayed results. */
+	TArray<FSearchResult> ItemsFound;
+
+	void Setup()
+	{
+		RootSearchResult = MakeShareable(new FFindInFlowResult(TEXT("Root")));
+	}
+
+	void Reset()
+	{
+		ItemsFound.Empty();
+		RootSearchResult->Children.Empty();
+	}
+};
+
+/**
+ * Widget for searching Flow nodes within one or all Flow Assets.
+ * Thin presenter over FFlowSearch - all search logic lives in FlowSearch.h/cpp.
+ * Responsibilities: UI state -> FFlowSearchQuery, FFlowSearchResultItem[] -> FFindInFlowResult
+ * tree, tree-view display, click/double-click navigation, INI persistence.
+ */
 class SFindInFlow : public SCompoundWidget
 {
 public:
-	SLATE_BEGIN_ARGS(SFindInFlow){}
+	SLATE_BEGIN_ARGS(SFindInFlow) {}
 	SLATE_END_ARGS()
 
-	void Construct(const FArguments& InArgs, TSharedPtr<class FFlowAssetEditor> InFlowAssetEditor);
+	void Construct(const FArguments& InArgs, const TSharedPtr<class FFlowAssetEditor>& InFlowAssetEditor);
 
-	/** Focuses this widget's search box */
+	/* Focuses this widget's search box. */
 	void FocusForUse() const;
 
-private:
+protected:
+
 	typedef TSharedPtr<FFindInFlowResult> FSearchResult;
 	typedef STreeView<FSearchResult> STreeViewType;
 
-	/** Called when user changes the text they are searching for */
+	/* Called when user changes the text they are searching for. */
 	void OnSearchTextChanged(const FText& Text);
 
-	/** Called when user commits text */
+	/* Called when user commits text. */
 	void OnSearchTextCommitted(const FText& Text, ETextCommit::Type CommitType);
 
-	/** Get the children of a row */
-	void OnGetChildren(FSearchResult InItem, TArray<FSearchResult>& OutChildren);
+	/* Called when search button is clicked. */
+	FReply OnSearchButtonClicked();
 
-	/** Called when user clicks on a new result */
-	void OnTreeSelectionChanged(FSearchResult Item, ESelectInfo::Type SelectInfo);
-	
-	/* Called when user double clicks on a new result */
-	void OnTreeSelectionDoubleClicked( FSearchResult Item );
+	/* Get the children of a row. */
+	static void OnGetChildren(FSearchResult InItem, TArray<FSearchResult>& OutChildren);
 
-	/** Called when whether find in sub graph changed */
-	void OnFindInSubGraphStateChanged(ECheckBoxState CheckBoxState);
+	/* Called when user clicks on a new result. */
+	void OnTreeSelectionChanged(FSearchResult Item, ESelectInfo::Type SelectInfo) const;
 
-	/** Called when a new row is being generated */
-	TSharedRef<ITableRow> OnGenerateRow(FSearchResult InItem, const TSharedRef<STableViewBase>& OwnerTable);
+	/* Called when user double-clicks on a new result. */
+	static void OnTreeSelectionDoubleClicked(FSearchResult Item);
 
-	/** Begins the search based on the SearchValue */
+	/* Called when scope selection changed. */
+	void OnScopeChanged(TSharedPtr<EFlowSearchScope> NewSelection, ESelectInfo::Type SelectInfo);
+
+	/* Called when max depth changed. */
+	void OnMaxDepthChanged(int32 NewDepth);
+
+	/* Called when a new row is being generated. */
+	TSharedRef<ITableRow> OnGenerateRow(FSearchResult InItem, const TSharedRef<STableViewBase>& OwnerTable) const;
+
+	/* Generate widget for scope combo. */
+	static TSharedRef<SWidget> GenerateScopeWidget(TSharedPtr<EFlowSearchScope> Item);
+
+	/* Get current scope display text. */
+	FText GetCurrentScopeText() const;
+
+	TSharedRef<SWidget> MakePinFilterMenu();
+	FText GetPinFilterSummaryText() const;
+	FText GetPinFilterToolTip() const;
+	bool ArePinFiltersEnabled() const;
+	void OnPinDirectionChanged(EFlowSearchPinDirection NewDirection);
+	void OnPinConnectionChanged(EFlowSearchPinConnectionState NewConnection);
+
+	/* Runs FFlowSearch::Search and populates SearchResults from the flat item list. */
 	void InitiateSearch();
-	
-	/** Find any results that contain all of the tokens */
-	void MatchTokens(const TArray<FString>& Tokens);
 
-	/** Find if child contains all of the tokens and add a result accordingly */
-	static void MatchTokensInChild(const TArray<FString>& Tokens, UEdGraphNode* Child, FSearchResult ParentNode);
-	
-	/** Determines if a string matches the search tokens */
-	static bool StringMatchesSearchTokens(const TArray<FString>& Tokens, const FString& ComparisonString);
+	/* Maps one FFlowSearchResultItem to a tree result, loading its owning asset for navigation. */
+	static FSearchResult MakeResultItem(const struct FFlowSearchResultItem& Item);
 
-private:
-	/** Pointer back to the flow editor that owns us */
+	/* Returns nullptr when the asset has no graph or no node with this Guid. */
+	static UEdGraphNode* FindGraphNode(const UFlowAsset* Asset, const FGuid& NodeGuid);
+
+protected:
+	/* Pointer back to the flow editor that owns us. */
 	TWeakPtr<class FFlowAssetEditor> FlowAssetEditorPtr;
-	
-	/** The tree view displays the results */
+
+	/* The tree view displays the results. */
 	TSharedPtr<STreeViewType> TreeView;
 
-	/** The search text box */
+	/* The search text box. */
 	TSharedPtr<class SSearchBox> SearchTextField;
-	
-	/** This buffer stores the currently displayed results */
-	TArray<FSearchResult> ItemsFound;
 
-	/** we need to keep a handle on the root result, because it won't show up in the tree */
-	FSearchResult RootSearchResult;
+	/* The search button. */
+	TSharedPtr<SButton> SearchButton;
 
-	/** The string to highlight in the results */
+	/* Struct with all the search results. */
+	FFindInFlowAllResults SearchResults;
+
+	/* The string to highlight in the results. */
 	FText HighlightText;
 
-	/** The string to search for */
-	FString	SearchValue;
+	/* The string to search for. */
+	FString SearchValue;
 
-	/** Using to control whether search in sub graph */
-	bool bFindInSubGraph = false;
+	/* Search configuration. */
+	EFlowSearchFlags SearchFlags = EFlowSearchFlags::DefaultSearchFlags;
+	EFlowSearchPinDirection PinDirection = EFlowSearchPinDirection::Any;
+	EFlowSearchPinConnectionState PinConnection = EFlowSearchPinConnectionState::Any;
+
+	TSharedPtr<SSpinBox<int32>> MaxDepthSpinBox;
+	int32 MaxSearchDepth = 3;
+
+	/* Scope selection. */
+	TArray<TSharedPtr<EFlowSearchScope>> ScopeOptionList;
+	TSharedPtr<EFlowSearchScope> SelectedScopeOption;
+	EFlowSearchScope SearchScope = EFlowSearchScope::ThisAssetOnly;
 };

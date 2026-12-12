@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "GameFramework/SaveGame.h"
@@ -68,7 +67,7 @@ struct FLOW_API FFlowComponentSaveData
 
 struct FLOW_API FFlowArchive : public FObjectAndNameAsStringProxyArchive
 {
-	FFlowArchive(FArchive& InInnerArchive) : FObjectAndNameAsStringProxyArchive(InInnerArchive, true)
+	explicit FFlowArchive(FArchive& InInnerArchive) : FObjectAndNameAsStringProxyArchive(InInnerArchive, true)
 	{
 		ArIsSaveGame = true;
 	}
@@ -80,8 +79,6 @@ class FLOW_API UFlowSaveGame : public USaveGame
 	GENERATED_BODY()
 
 public:
-	UFlowSaveGame() {};
-
 	UPROPERTY(VisibleAnywhere, Category = "SaveGame")
 	FString SaveSlotName = TEXT("FlowSave");
 

@@ -1,6 +1,6 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "LevelSequence/FlowLevelSequencePlayer.h"
+
 #include "LevelSequence/FlowLevelSequenceActor.h"
 #include "Nodes/FlowNode.h"
 
@@ -9,24 +9,28 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowLevelSequencePlayer)
 
-UFlowLevelSequencePlayer::UFlowLevelSequencePlayer(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, FlowEventReceiver(nullptr)
-{
-}
-
 UFlowLevelSequencePlayer* UFlowLevelSequencePlayer::CreateFlowLevelSequencePlayer(
 	const UObject* WorldContextObject,
 	ULevelSequence* LevelSequence,
-	FMovieSceneSequencePlaybackSettings Settings,
-	FLevelSequenceCameraSettings CameraSettings,
-	AActor* TransformOriginActor,
+	const FMovieSceneSequencePlaybackSettings& Settings,
+	const FLevelSequenceCameraSettings CameraSettings,
+	const AActor* TransformOriginActor,
 	const bool bReplicates,
 	const bool bAlwaysRelevant,
-	ALevelSequenceActor*& OutActor
+	TObjectPtr<AFlowLevelSequenceActor>& OutActor,
+	UClass* ActorClass
 )
 {
 	if (LevelSequence == nullptr)
+	{
+		return nullptr;
+	}
+
+	if (ActorClass == nullptr)
+	{
+		ActorClass = AFlowLevelSequenceActor::StaticClass();
+	}
+	else if (!ensureMsgf(ActorClass->IsChildOf<AFlowLevelSequenceActor>(), TEXT("%s isn't a child of AFlowLevelSequenceActor"), *ActorClass->GetName()))
 	{
 		return nullptr;
 	}
@@ -42,7 +46,7 @@ UFlowLevelSequencePlayer* UFlowLevelSequencePlayer::CreateFlowLevelSequencePlaye
 	{
 		// apply Transform Origin
 		// https://dev.epicgames.com/documentation/en-us/unreal-engine/creating-level-sequences-with-dynamic-transforms-in-unreal-engine
-		if (TransformOriginActor->IsValidLowLevel())
+		if (TransformOriginActor)
 		{
 			// moving Level Sequence Actor might allow proper distance-based actor replication in networked games
 			SpawnTransform = TransformOriginActor->GetTransform();
@@ -53,18 +57,18 @@ UFlowLevelSequencePlayer* UFlowLevelSequencePlayer::CreateFlowLevelSequencePlaye
 	// Create Sequence Actor
 	// We use deferred spawn, so we can set all actor properties prior to its initialization.
 	// This also helpful in case of multiplayer, since all actor settings are replicated with the spawned actor. No need to call replication just after spawn.
-	AFlowLevelSequenceActor* Actor = World->SpawnActorDeferred<AFlowLevelSequenceActor>(AFlowLevelSequenceActor::StaticClass(), SpawnTransform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	AFlowLevelSequenceActor* Actor = World->SpawnActorDeferred<AFlowLevelSequenceActor>(ActorClass,SpawnTransform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 	Actor->SetPlaybackSettings(Settings);
 	Actor->CameraSettings = CameraSettings;
 
-	// apply Transform Origin to spawned actor
-	if (TransformOriginActor->IsValidLowLevel())
+	// InstanceData is not set to replicate to the clients, 
+	// so the clients will still play the level sequence using the world origin as the sequence origin.
+	// Instead of replicating the data, just assume the spawn transform of the level sequence actor is the sequence origin.
+	// The level sequence actor was either spawned at the world origin or at the transform of TransformOriginActor.
+	if (UDefaultLevelSequenceInstanceData* InstanceData = Cast<UDefaultLevelSequenceInstanceData>(Actor->DefaultInstanceData))
 	{
-		if (UDefaultLevelSequenceInstanceData* InstanceData = Cast<UDefaultLevelSequenceInstanceData>(Actor->DefaultInstanceData))
-		{
-			Actor->bOverrideInstanceData = true;
-			InstanceData->TransformOriginActor = TransformOriginActor;
-		}
+		Actor->bOverrideInstanceData = true;
+		InstanceData->TransformOriginActor = Actor;
 	}
 
 	// support networking

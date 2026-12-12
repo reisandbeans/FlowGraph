@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Graph/FlowGraphSchema_Actions.h"
 
 #include "Graph/FlowGraph.h"
@@ -25,7 +24,7 @@
 /////////////////////////////////////////////////////
 // Flow Node
 
-UEdGraphNode* FFlowGraphSchemaAction_NewNode::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2D Location, bool bSelectNewNode /* = true*/)
+UEdGraphNode* FFlowGraphSchemaAction_NewNode::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2f& Location, bool bSelectNewNode /* = true*/)
 {
 	// prevent adding new nodes while playing
 	if (GEditor->PlayWorld != nullptr)
@@ -41,7 +40,7 @@ UEdGraphNode* FFlowGraphSchemaAction_NewNode::PerformAction(class UEdGraph* Pare
 	return nullptr;
 }
 
-UFlowGraphNode* FFlowGraphSchemaAction_NewNode::CreateNode(UEdGraph* ParentGraph, UEdGraphPin* FromPin, const UClass* NodeClass, const FVector2D Location, const bool bSelectNewNode /*= true*/)
+UFlowGraphNode* FFlowGraphSchemaAction_NewNode::CreateNode(UEdGraph* ParentGraph, UEdGraphPin* FromPin, const UClass* NodeClass, const FVector2f Location, const bool bSelectNewNode /*= true*/)
 {
 	check(NodeClass);
 
@@ -153,6 +152,13 @@ UFlowGraphNode* FFlowGraphSchemaAction_NewNode::RecreateNode(UEdGraph* ParentGra
 		OldInstance->DestroyNode();
 	}
 
+	// move AddOns from the old node
+	// Done after destroying the old node, since it rebuilds runtime AddOns of the shared FlowNode from its SubNodes.
+	if (UFlowGraphNode* OldFlowGraphNode = Cast<UFlowGraphNode>(OldInstance))
+	{
+		NewGraphNode->MoveSubNodesFrom(*OldFlowGraphNode);
+	}
+
 	// call notifies
 	NewGraphNode->PostPlacedNewNode();
 	ParentGraph->NotifyGraphChanged();
@@ -203,25 +209,20 @@ UFlowGraphNode* FFlowGraphSchemaAction_NewNode::ImportNode(UEdGraph* ParentGraph
 
 FText FFlowGraphSchemaAction_NewNode::GetNodeCategory(const UFlowNodeBase* Node, const UFlowGraphSettings& GraphSettings)
 {
-	const FString* CategoryOverridenByUser = GraphSettings.OverridenNodeCategories.Find(Node->GetClass());
-	if (CategoryOverridenByUser && !CategoryOverridenByUser->IsEmpty())
-	{
-		return FText::FromString(*CategoryOverridenByUser);
-	}
-
-	return FText::FromString(Node->GetNodeCategory());
+	const FString NodeCategoryString = UFlowGraphSettings::GetNodeCategoryForNode(*Node);
+	return FText::FromString(NodeCategoryString);
 }
 
 /////////////////////////////////////////////////////
 // New SubNode (AddOn)
 
-UEdGraphNode* FFlowSchemaAction_NewSubNode::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2D Location, bool bSelectNewNode)
+UEdGraphNode* FFlowSchemaAction_NewSubNode::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2f& Location, bool bSelectNewNode)
 {
-	ParentNode->AddSubNode(NodeTemplate, ParentGraph);
+	ParentNode->AddSubNode(NodeTemplate);
 	return nullptr;
 }
 
-UEdGraphNode* FFlowSchemaAction_NewSubNode::PerformAction(class UEdGraph* ParentGraph, TArray<UEdGraphPin*>& FromPins, const FVector2D Location, bool bSelectNewNode)
+UEdGraphNode* FFlowSchemaAction_NewSubNode::PerformAction(class UEdGraph* ParentGraph, TArray<UEdGraphPin*>& FromPins, const FVector2f& Location, bool bSelectNewNode)
 {
 	return PerformAction(ParentGraph, nullptr, Location, bSelectNewNode);
 }
@@ -250,13 +251,29 @@ UFlowGraphNode* FFlowSchemaAction_NewSubNode::RecreateNode(UEdGraph* ParentGraph
 	FlowNodeAddOn->SetGraphNode(NewGraphNode);
 	NewGraphNode->SetNodeTemplate(FlowNodeAddOn);
 
+	UFlowGraphNode* OldFlowGraphNode = Cast<UFlowGraphNode>(OldInstance);
+	const int32 OldSubNodeIndex = ParentFlowGraphNode->SubNodes.IndexOfByKey(OldFlowGraphNode);
+
 	// remove leftover
 	if (OldInstance)
 	{
 		OldInstance->DestroyNode();
 	}
 
-	ParentFlowGraphNode->AddSubNode(NewGraphNode, ParentGraph);
+	// move nested AddOns from the old node
+	if (OldFlowGraphNode)
+	{
+		NewGraphNode->MoveSubNodesFrom(*OldFlowGraphNode);
+	}
+
+	ParentFlowGraphNode->AddSubNode(NewGraphNode);
+
+	// keep the position of the old node among parent's SubNodes
+	if (OldSubNodeIndex != INDEX_NONE)
+	{
+		ParentFlowGraphNode->SubNodes.RemoveSingle(NewGraphNode);
+		ParentFlowGraphNode->SubNodes.Insert(NewGraphNode, OldSubNodeIndex);
+	}
 
 	// call notifies
 	ParentGraph->NotifyGraphChanged();
@@ -265,9 +282,9 @@ UFlowGraphNode* FFlowSchemaAction_NewSubNode::RecreateNode(UEdGraph* ParentGraph
 	return NewGraphNode;
 }
 
-TSharedPtr<FFlowSchemaAction_NewSubNode> FFlowSchemaAction_NewSubNode::AddNewSubNodeAction(FGraphActionListBuilderBase& ContextMenuBuilder, const FText& Category, const FText& MenuDesc, const FText& Tooltip)
+TSharedPtr<FFlowSchemaAction_NewSubNode> FFlowSchemaAction_NewSubNode::AddNewSubNodeAction(FGraphActionListBuilderBase& ContextMenuBuilder, const FText& Category, const FText& MenuDesc, const FText& Tooltip, const FText& Keywords)
 {
-	TSharedPtr<FFlowSchemaAction_NewSubNode> NewAction = MakeShared<FFlowSchemaAction_NewSubNode>(Category, MenuDesc, Tooltip, 0);
+	TSharedPtr<FFlowSchemaAction_NewSubNode> NewAction = MakeShared<FFlowSchemaAction_NewSubNode>(Category, MenuDesc, Tooltip, 0, Keywords);
 	ContextMenuBuilder.AddAction(NewAction);
 	return NewAction;
 }
@@ -275,7 +292,7 @@ TSharedPtr<FFlowSchemaAction_NewSubNode> FFlowSchemaAction_NewSubNode::AddNewSub
 /////////////////////////////////////////////////////
 // Paste
 
-UEdGraphNode* FFlowGraphSchemaAction_Paste::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2D Location, const bool bSelectNewNode/* = true*/)
+UEdGraphNode* FFlowGraphSchemaAction_Paste::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2f& Location, const bool bSelectNewNode/* = true*/)
 {
 	// prevent adding new nodes while playing
 	if (GEditor->PlayWorld == nullptr)
@@ -289,7 +306,7 @@ UEdGraphNode* FFlowGraphSchemaAction_Paste::PerformAction(class UEdGraph* Parent
 /////////////////////////////////////////////////////
 // New Comment
 
-UEdGraphNode* FFlowGraphSchemaAction_NewComment::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2D Location, const bool bSelectNewNode/* = true*/)
+UEdGraphNode* FFlowGraphSchemaAction_NewComment::PerformAction(class UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2f& Location, const bool bSelectNewNode/* = true*/)
 {
 	// prevent adding new nodes while playing
 	if (GEditor->PlayWorld != nullptr)
@@ -297,8 +314,11 @@ UEdGraphNode* FFlowGraphSchemaAction_NewComment::PerformAction(class UEdGraph* P
 		return nullptr;
 	}
 
-	UEdGraphNode_Comment* CommentTemplate = NewObject<UEdGraphNode_Comment>();
-	FVector2D SpawnLocation = Location;
+	const FScopedTransaction Transaction(LOCTEXT("AddComment", "Add Comment"));
+	ParentGraph->Modify();
+
+	UEdGraphNode_Comment* CommentNode = NewObject<UEdGraphNode_Comment>(ParentGraph, UEdGraphNode_Comment::StaticClass(), NAME_None, RF_Transactional);
+	FVector2f SpawnLocation = Location;
 
 	const TSharedPtr<SFlowGraphEditor> FlowGraphEditor = FFlowGraphUtils::GetFlowGraphEditor(ParentGraph);
 	if (FlowGraphEditor.IsValid())
@@ -306,13 +326,35 @@ UEdGraphNode* FFlowGraphSchemaAction_NewComment::PerformAction(class UEdGraph* P
 		FSlateRect Bounds;
 		if (FlowGraphEditor->GetBoundsForSelectedNodes(Bounds, 50.0f))
 		{
-			CommentTemplate->SetBounds(Bounds);
-			SpawnLocation.X = CommentTemplate->NodePosX;
-			SpawnLocation.Y = CommentTemplate->NodePosY;
+			CommentNode->SetBounds(Bounds);
+			SpawnLocation.X = CommentNode->NodePosX;
+			SpawnLocation.Y = CommentNode->NodePosY;
 		}
 	}
 
-	return FEdGraphSchemaAction_NewNode::SpawnNodeFromTemplate<UEdGraphNode_Comment>(ParentGraph, CommentTemplate, SpawnLocation);
+	// register to the graph
+	{
+		CommentNode->CreateNewGuid();
+
+		// start editing the comment text right after creation
+		constexpr bool bCreatedByUserAction = true;
+		ParentGraph->AddNode(CommentNode, bCreatedByUserAction, bSelectNewNode);
+	}
+
+	// set position
+	CommentNode->NodePosX = SpawnLocation.X;
+	CommentNode->NodePosY = SpawnLocation.Y;
+
+	// set default values
+	CommentNode->PostPlacedNewNode();
+
+	// select in editor UI
+	if (bSelectNewNode && FlowGraphEditor.IsValid())
+	{
+		FlowGraphEditor->SelectSingleNode(CommentNode);
+	}
+
+	return CommentNode;
 }
 
 #undef LOCTEXT_NAMESPACE

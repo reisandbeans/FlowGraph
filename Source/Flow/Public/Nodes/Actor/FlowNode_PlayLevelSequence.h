@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "EngineDefines.h"
@@ -7,61 +6,70 @@
 #include "LevelSequencePlayer.h"
 #include "MovieSceneSequencePlayer.h"
 
+#include "Interfaces/FlowPreloadableInterface.h"
 #include "Nodes/FlowNode.h"
 #include "FlowNode_PlayLevelSequence.generated.h"
 
+class AFlowLevelSequenceActor;
 class UFlowLevelSequencePlayer;
 
 DECLARE_MULTICAST_DELEGATE(FFlowNodeLevelSequenceEvent);
 
 /**
- * Order of triggering outputs after calling Start
- * - PreStart, just before starting playback
- * - Started
- * - Out (always, even if Sequence is invalid)
- * - Completed
+ * Plays a Level Sequence asset, firing PreStart, Started, Out, and Completed outputs in that order, and supports
+ * save/restore of playback position. Attach LevelSequenceActorBinding AddOns to override named sequence actor
+ * bindings before playback begins.
  */
-UCLASS(NotBlueprintable, meta = (DisplayName = "Play Level Sequence"))
-class FLOW_API UFlowNode_PlayLevelSequence : public UFlowNode
+UCLASS(NotBlueprintable, meta = (DisplayName = "Play Level Sequence", Keywords = "cutscene"))
+class FLOW_API UFlowNode_PlayLevelSequence
+	: public UFlowNode
+	, public IFlowPreloadableInterface
 {
-	GENERATED_UCLASS_BODY()
+	GENERATED_BODY()
+
+public:
+	UFlowNode_PlayLevelSequence();
+
 	friend struct FFlowTrackExecutionToken;
 
-public:	
+public:
 	static FFlowNodeLevelSequenceEvent OnPlaybackStarted;
 	static FFlowNodeLevelSequenceEvent OnPlaybackCompleted;
 
+	/* The Level Sequence asset to play. */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
 	TSoftObjectPtr<ULevelSequence> Sequence;
 
+	/* Playback settings: start/end frames, play rate, loop count, etc. */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
 	FMovieSceneSequencePlaybackSettings PlaybackSettings;
 
+	/* When true, plays the sequence in reverse. */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
-	bool bPlayReverse;
+	bool bPlayReverse = false;
 
 	UPROPERTY(EditAnywhere, Category = "Sequence")
 	FLevelSequenceCameraSettings CameraSettings;
-	
-	// Level Sequence playback can be moved to any place in the world by applying Transform Origin
-	// Enabling this option will use actor that created Root Flow instance, i.e. World Settings or Player Controller
-	// https://docs.unrealengine.com/5.0/en-US/creating-level-sequences-with-dynamic-transforms-in-unreal-engine/
-	UPROPERTY(EditAnywhere, Category = "Sequence")
-	bool bUseGraphOwnerAsTransformOrigin;
 
-	// If true, playback of this level sequence on the server will be synchronized across other clients
+	/* Level Sequence playback can be moved to any place in the world by applying Transform Origin.
+	 * Enabling this option will use actor that created Root Flow instance, i.e. World Settings or Player Controller/
+	 * See https://docs.unrealengine.com/5.0/en-US/creating-level-sequences-with-dynamic-transforms-in-unreal-engine/ */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
-	bool bReplicates;
+	bool bUseGraphOwnerAsTransformOrigin = false;
 
-	// Always relevant for network (overrides bOnlyRelevantToOwner)
+	/* If true, playback of this level sequence on the server will be synchronized across other clients. */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
-	bool bAlwaysRelevant;
+	bool bReplicates = false;
 
-	// If True, Play Rate will by multiplied by Custom Time Dilation
-	// Enabling this option will use Custom Time Dilation from actor that created Root Flow instance, i.e. World Settings or Player Controller
+	/* Always relevant for network (overrides bOnlyRelevantToOwner). */
 	UPROPERTY(EditAnywhere, Category = "Sequence")
-	bool bApplyOwnerTimeDilation;
-	
+	bool bAlwaysRelevant = false;
+
+	/* If True, Play Rate will be multiplied by Custom Time Dilation.
+	 * Enabling this option will use Custom Time Dilation from actor that created Root Flow instance, i.e. World Settings or Player Controller. */
+	UPROPERTY(EditAnywhere, Category = "Sequence")
+	bool bApplyOwnerTimeDilation = true;
+
 protected:
 	UPROPERTY()
 	TObjectPtr<ULevelSequence> LoadedSequence;
@@ -69,19 +77,24 @@ protected:
 	UPROPERTY()
 	TObjectPtr<UFlowLevelSequencePlayer> SequencePlayer;
 
-	// Play Rate set by the user in PlaybackSettings
-	float CachedPlayRate;
+	UPROPERTY()
+	TObjectPtr<AFlowLevelSequenceActor> SequenceActor;
+
+	/* Play Rate set by the user in PlaybackSettings. */
+	float CachedPlayRate = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float StartTime;
+	float StartTime = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float ElapsedTime;
+	float ElapsedTime = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float TimeDilation;
+	float TimeDilation = 1.0f;
 
 	FStreamableManager StreamableManager;
+
+	TSharedPtr<FStreamableHandle> PreloadHandle;
 
 public:
 #if WITH_EDITOR
@@ -93,15 +106,23 @@ public:
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 
-	virtual void PreloadContent() override;
+	// IFlowPreloadableInterface
+	virtual EFlowPreloadResult PreloadContent() override;
 	virtual void FlushContent() override;
+	// --
 
+protected:
+	// UFlowNodeBase
+	virtual EFlowAddOnAcceptResult AcceptFlowNodeAddOnChild_Implementation(const UFlowNodeAddOn* AddOnTemplate, const TArray<UFlowNodeAddOn*>& AdditionalAddOnsToAssumeAreChildren) const override;
+	// --
+
+public:
 	virtual void InitializeInstance() override;
 	void CreatePlayer();
 
-protected:
 	virtual void ExecuteInput(const FName& PinName) override;
 
+protected:
 	virtual void OnSave_Implementation() override;
 	virtual void OnLoad_Implementation() override;
 
@@ -117,8 +138,6 @@ protected:
 
 public:
 	virtual void StopPlayback();
-
-protected:
 	virtual void Cleanup() override;
 
 public:
@@ -126,13 +145,20 @@ public:
 
 #if WITH_EDITOR
 	virtual FString GetNodeDescription() const override;
-	virtual EDataValidationResult ValidateNode() override;
-	
 	virtual FString GetStatusString() const override;
 	virtual UObject* GetAssetToEdit() override;
+	
+protected:	
+	virtual EDataValidationResult ValidateNode() override;
 #endif
 
 #if ENABLE_VISUAL_LOG
+public:	
 	virtual void GrabDebugSnapshot(struct FVisualLogEntry* Snapshot) const override;
+#endif
+
+#if WITH_EDITOR
+public:
+	virtual const FFlowAgentDoc& GetAgentDoc() const override;
 #endif
 };

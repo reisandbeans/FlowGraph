@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Graph/Nodes/FlowGraphNode.h"
 
 #include "FlowAsset.h"
@@ -9,18 +8,22 @@
 #include "Debugger/FlowDebuggerSubsystem.h"
 
 #include "FlowEditorCommands.h"
+#include "FlowLogChannels.h"
 #include "Graph/FlowGraph.h"
 #include "Graph/FlowGraphEditorSettings.h"
 #include "Graph/FlowGraphSchema.h"
 #include "Graph/FlowGraphSettings.h"
+#include "Graph/Nodes/FlowGraphNode_Reroute.h"
 #include "Graph/Widgets/SFlowGraphNode.h"
 #include "Graph/Widgets/SGraphEditorActionMenuFlow.h"
+#include "Interfaces/FlowDataPinValueSupplierInterface.h"
+#include "Types/FlowDataPinValue.h"
 
 #include "BlueprintNodeHelpers.h"
 #include "Developer/ToolMenus/Public/ToolMenus.h"
 #include "DiffResults.h"
 #include "Editor.h"
-#include "FlowLogChannels.h"
+#include "Editor/Transactor.h"
 #include "Framework/Commands/GenericCommands.h"
 #include "GraphDiffControl.h"
 #include "GraphEditorActions.h"
@@ -28,21 +31,91 @@
 #include "Kismet2/KismetEditorUtilities.h"
 #include "ScopedTransaction.h"
 #include "SourceCodeNavigation.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Textures/SlateIcon.h"
 #include "ToolMenuSection.h"
-#include "Editor/Transactor.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowGraphNode)
 
 #define LOCTEXT_NAMESPACE "FlowGraphNode"
 
-UFlowGraphNode::UFlowGraphNode(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, NodeInstance(nullptr)
-	, bBlueprintCompilationPending(false)
-	, bIsReconstructingNode(false)
-	, bIsDestroyingNode(false)
-	, bNeedsFullReconstruction(false)
+void CleanInvalidPins(TArray<FFlowPin>& Array)
+{
+	for (int i = Array.Num() - 1; i >= 0; --i)
+	{
+		if (!Array[i].IsValid())
+		{
+			Array.RemoveAtSwap(i, EAllowShrinking::No);
+		}
+	}
+}
+
+void CleanInvalidPins(TArray<UEdGraphPin*>& Array)
+{
+	for (int i = Array.Num() - 1; i >= 0; --i)
+	{
+		if (Array[i]->bOrphanedPin)
+		{
+			Array.RemoveAtSwap(i, EAllowShrinking::No);
+		}
+	}
+}
+
+bool CheckPinsMatch(const TArray<FFlowPin>& LeftPins, const TArray<FFlowPin>& RightPins)
+{
+	if (LeftPins.Num() != RightPins.Num())
+	{
+		return false;
+	}
+
+	for (const FFlowPin& Left : LeftPins)
+	{
+		// Do a deep pin match (not a simple name-only match)
+		auto PinsAreEqualPredicate = [&Left](const FFlowPin& Right)
+		{
+			return Left.DeepIsEqual(Right);
+		};
+
+		// For each required pin, make sure the existing pins array contains a pin that matches by name and type
+		if (!RightPins.ContainsByPredicate(PinsAreEqualPredicate))
+		{
+			// Something didn't match!
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool CheckPinsMatch(const TArray<UEdGraphPin*>& GraphPins, const TArray<FFlowPin>& NodePins, const EEdGraphPinDirection PinDirection)
+{
+	// Compare valid pin counts
+	if (GraphPins.Num() != NodePins.Num())
+	{
+		return false;
+	}
+
+	// Compare valid pin names
+	for (const FFlowPin& FlowNodePin : NodePins)
+	{
+		if (!GraphPins.ContainsByPredicate([&FlowNodePin, PinDirection](const UEdGraphPin* GraphNodePin)
+		{
+			return GraphNodePin->PinName == FlowNodePin.PinName
+				&& GraphNodePin->Direction == PinDirection
+				&& GraphNodePin->PinFriendlyName.EqualTo(FlowNodePin.PinFriendlyName)
+				&& GraphNodePin->PinToolTip == FlowNodePin.PinToolTip;
+		}))
+		{
+			// Could not match the pin from the flow node with any of the EdPins array.
+			// we have a mismatch between the ed graph pins and the flow node, something changed.
+			return false;
+		}
+	}
+
+	return true;
+}
+
+UFlowGraphNode::UFlowGraphNode()
 {
 	OrphanedPinSaveMode = ESaveOrphanPinMode::SaveAll;
 }
@@ -65,9 +138,12 @@ UFlowNodeBase* UFlowGraphNode::GetFlowNodeBase() const
 	{
 		if (const UFlowNode* FlowNode = Cast<UFlowNode>(NodeInstance))
 		{
-			if (const UFlowAsset* InspectedInstance = FlowNode->GetFlowAsset()->GetInspectedInstance())
+			if (const UFlowAsset* FlowAsset = FlowNode->GetFlowAsset())
 			{
-				return InspectedInstance->GetNode(FlowNode->GetGuid());
+				if (const UFlowAsset* InspectedInstance = FlowAsset->GetInspectedInstance())
+				{
+					return InspectedInstance->GetNode(FlowNode->GetGuid());
+				}
 			}
 		}
 
@@ -115,7 +191,7 @@ void UFlowGraphNode::PostEditImport()
 
 	// Reset the owning graph after an edit import
 	ResetNodeOwner();
-
+	UpdateNodeClassData();
 	if (NodeInstance)
 	{
 		InitializeInstance();
@@ -178,7 +254,7 @@ void UFlowGraphNode::PostCopyNode()
 		if (NodeInstance->GetOuter() != FlowAsset)
 		{
 			// Ensures NodeInstance is owned by the FlowAsset
-			NodeInstance->Rename(nullptr, FlowAsset, REN_DontCreateRedirectors);
+			NodeInstance->Rename(nullptr, FlowAsset, REN_DontCreateRedirectors | REN_DoNotDirty);
 		}
 
 		NodeInstance->SetGraphNode(this);
@@ -193,6 +269,14 @@ void UFlowGraphNode::SubscribeToExternalChanges()
 	if (NodeInstance)
 	{
 		NodeInstance->OnReconstructionRequested.BindUObject(this, &UFlowGraphNode::OnExternalChange);
+
+		for (UFlowGraphNode* SubNode : SubNodes)
+		{
+			if (SubNode->NodeInstance)
+			{
+				SubNode->NodeInstance->OnAddOnRequestedParentReconstruction.BindUObject(this, &UFlowGraphNode::OnExternalChange);
+			}
+		}
 	}
 }
 
@@ -305,15 +389,20 @@ void UFlowGraphNode::ReconstructNode()
 		return;
 	}
 
-	bIsReconstructingNode = true;
+	TGuardValue<bool> GuardIsReconstructingNode(bIsReconstructingNode, true);
 	FScopedTransaction Transaction(LOCTEXT("ReconstructNode", "Reconstruct Node"), !GUndo);
 
-	const bool bNodeDataPinsUpdated = TryUpdateAutoDataPins(); // This must be called first, it updates the underlying data for data pins of the Flow Node 
-	const bool bNodeExecPinsUpdated = TryUpdateNodePins(); // Updates all pins of the Flow Node (native pins, meta auto pins, and context pins which include data pins for now)
+	if (UFlowNode* FlowNode = Cast<UFlowNode>(NodeInstance))
+	{
+		FlowNode->SetupForEditing(*this);
+	}
+
+	TMap<FName, FName> AutoDataPinNameRemap;
+	const bool bAnyPinsUpdated = TryUpdateNodePins(AutoDataPinNameRemap); // Updates all pins of the Flow Node (native pins, meta auto pins, and context pins which include data pins for now)
 	const bool bAreGraphPinsMismatched = !CheckGraphPinsMatchNodePins(); // This must be called last since it checks the existing graph node against the cleaned up Flow Node instance
 
-	const bool bGraphNodeRequiresReconstruction = bNeedsFullReconstruction || bNodeDataPinsUpdated || bNodeExecPinsUpdated || bAreGraphPinsMismatched;
-	if (bGraphNodeRequiresReconstruction)
+	// Does Graph Node requires reconstruction?
+	if (bNeedsFullReconstruction || bAnyPinsUpdated || bAreGraphPinsMismatched)
 	{
 		Modify();
 
@@ -324,7 +413,7 @@ void UFlowGraphNode::ReconstructNode()
 		OutputPins.Reset();
 
 		AllocateDefaultPins();
-		RewireOldPinsToNewPins(OldPins);
+		RewireOldPinsToNewPins(OldPins, AutoDataPinNameRemap);
 
 		// Destroy old pins
 		for (UEdGraphPin* OldPin : OldPins)
@@ -334,7 +423,7 @@ void UFlowGraphNode::ReconstructNode()
 			DestroyPin(OldPin);
 		}
 
-		// clear breakpoints for destroyed pins 
+		// Clear breakpoints for destroyed pins 
 		if (UFlowDebuggerSubsystem* DebuggerSubsystem = GEngine->GetEngineSubsystem<UFlowDebuggerSubsystem>())
 		{
 			DebuggerSubsystem->RemoveObsoletePinBreakpoints(this);
@@ -346,8 +435,6 @@ void UFlowGraphNode::ReconstructNode()
 	// This ensures the graph editor 'Refresh' button still rebuilds all the graph widgets even if the FlowGraphNode has nothing to update
 	// Ideally we could get rid of the 'Refresh' button, but I think it will keep being useful, esp. for users making rough custom widgets
 	(void)OnReconstructNodeCompleted.ExecuteIfBound();
-
-	bIsReconstructingNode = false;
 }
 
 void UFlowGraphNode::AllocateDefaultPins()
@@ -368,7 +455,7 @@ void UFlowGraphNode::AllocateDefaultPins()
 	}
 }
 
-void UFlowGraphNode::RewireOldPinsToNewPins(TArray<UEdGraphPin*>& InOldPins)
+void UFlowGraphNode::RewireOldPinsToNewPins(TArray<UEdGraphPin*>& InOldPins, const TMap<FName, FName>& PinNameRemap)
 {
 	TArray<UEdGraphPin*> OrphanedOldPins;
 	TArray<bool> NewPinMatched; // Tracks whether a NewPin has already been matched to an OldPin
@@ -387,6 +474,19 @@ void UFlowGraphNode::RewireOldPinsToNewPins(TArray<UEdGraphPin*>& InOldPins)
 	for (int32 OldPinIndex = InOldPins.Num() - 1; OldPinIndex >= 0; --OldPinIndex)
 	{
 		UEdGraphPin* OldPin = InOldPins[OldPinIndex];
+		FName OldPinNameForMatch = OldPin->PinName;
+		const bool bExactNameStillExists = Pins.ContainsByPredicate([OldPin](const UEdGraphPin* Pin)
+		{
+			return Pin->Direction == OldPin->Direction && Pin->PinName == OldPin->PinName;
+		});
+
+		if (OldPin->Direction == EGPD_Input && !bExactNameStillExists)
+		{
+			if (const FName* RemappedPinName = PinNameRemap.Find(OldPin->PinName))
+			{
+				OldPinNameForMatch = *RemappedPinName;
+			}
+		}
 
 		// common case is for InOldPins and Pins to match, so we start searching from the current index:
 		bool bMatched = false;
@@ -399,7 +499,7 @@ void UFlowGraphNode::RewireOldPinsToNewPins(TArray<UEdGraphPin*>& InOldPins)
 			{
 				UEdGraphPin* NewPin = Pins[NewPinIndex];
 
-				if (NewPin->PinName == OldPin->PinName)
+				if (NewPin->Direction == OldPin->Direction && NewPin->PinName == OldPinNameForMatch)
 				{
 					ReconstructSinglePin(NewPin, OldPin);
 
@@ -514,6 +614,7 @@ void UFlowGraphNode::GetNodeContextMenuActions(class UToolMenu* Menu, class UGra
 			Section.AddMenuEntry(GenericCommands.Cut);
 			Section.AddMenuEntry(GenericCommands.Copy);
 			Section.AddMenuEntry(GenericCommands.Duplicate);
+			Section.AddMenuEntry(GenericCommands.Paste);
 
 			Section.AddMenuEntry(GraphCommands.BreakNodeLinks);
 
@@ -530,6 +631,23 @@ void UFlowGraphNode::GetNodeContextMenuActions(class UToolMenu* Menu, class UGra
 			{
 				Section.AddMenuEntry(FlowGraphCommands.AddOutput);
 			}
+		}
+
+		{
+			FToolMenuSection& Section = Menu->AddSection("FlowGraphNodeOrganization", LOCTEXT("NodeOrganization", "Organization"));
+			Section.AddSubMenu("Alignment", LOCTEXT("AlignmentHeader", "Alignment"), FText(), FNewToolMenuDelegate::CreateLambda([](UToolMenu* SubMenu)
+			{
+				FToolMenuSection& SubMenuSection = SubMenu->AddSection("EdGraphSchemaAlignment", LOCTEXT("AlignHeader", "Align"));
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesTop);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesMiddle);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesBottom);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesLeft);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesCenter);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesRight);
+				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().StraightenConnections);
+			}));
+
+			Section.AddMenuEntry(FlowGraphCommands.ExtractToSubGraph);
 		}
 
 		{
@@ -568,35 +686,7 @@ void UFlowGraphNode::GetNodeContextMenuActions(class UToolMenu* Menu, class UGra
 				Section.AddMenuEntry(FlowGraphCommands.JumpToNodeDefinition);
 			}
 		}
-
-		{
-			FToolMenuSection& Section = Menu->AddSection("FlowGraphNodeOrganisation", LOCTEXT("NodeOrganisation", "Organisation"));
-			Section.AddSubMenu("Alignment", LOCTEXT("AlignmentHeader", "Alignment"), FText(), FNewToolMenuDelegate::CreateLambda([](UToolMenu* SubMenu)
-			{
-				FToolMenuSection& SubMenuSection = SubMenu->AddSection("EdGraphSchemaAlignment", LOCTEXT("AlignHeader", "Align"));
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesTop);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesMiddle);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesBottom);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesLeft);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesCenter);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().AlignNodesRight);
-				SubMenuSection.AddMenuEntry(FGraphEditorCommands::Get().StraightenConnections);
-			}));
-		}
 	}
-}
-
-void UFlowGraphNode::CreateAttachAddOnSubMenu(UToolMenu* Menu, UEdGraph* Graph) const
-{
-	UFlowGraphNode* MutableThis = const_cast<UFlowGraphNode*>(this);
-
-	const TSharedRef<SGraphEditorActionMenuFlow> Widget =
-		SNew(SGraphEditorActionMenuFlow)
-		.GraphObj(Graph)
-		.GraphNode(MutableThis)
-		.AutoExpandActionMenu(true);
-
-	Menu->AddMenuEntry("Section", FToolMenuEntry::InitWidget("Widget", Widget, FText(), true));
 }
 
 bool UFlowGraphNode::CanUserDeleteNode() const
@@ -650,7 +740,7 @@ FText UFlowGraphNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
 	if (NodeInstance)
 	{
-		if (UFlowGraphEditorSettings::Get()->bShowNodeClass)
+		if (GetDefault<UFlowGraphEditorSettings>()->bShowNodeClass)
 		{
 			FString CleanAssetName;
 			if (NodeInstance->GetClass()->ClassGeneratedBy)
@@ -686,7 +776,7 @@ FLinearColor UFlowGraphNode::GetNodeTitleColor() const
 			return DynamicColor;
 		}
 
-		if (const FLinearColor* StyleColor = UFlowGraphSettings::Get()->LookupNodeTitleColorForNode(*NodeInstance))
+		if (const FLinearColor* StyleColor = GetMutableDefault<UFlowGraphSettings>()->LookupNodeTitleColorForNode(*NodeInstance))
 		{
 			return *StyleColor;
 		}
@@ -714,11 +804,152 @@ FText UFlowGraphNode::GetTooltipText() const
 	return Tooltip;
 }
 
+void UFlowGraphNode::CreateAttachAddOnSubMenu(UToolMenu* Menu, UEdGraph* Graph) const
+{
+	UFlowGraphNode* MutableThis = const_cast<UFlowGraphNode*>(this);
+
+	const TSharedRef<SGraphEditorActionMenuFlow> Widget =
+		SNew(SGraphEditorActionMenuFlow)
+		.GraphObj(Graph)
+		.GraphNode(MutableThis)
+		.AutoExpandActionMenu(true);
+
+	Menu->AddMenuEntry("Section", FToolMenuEntry::InitWidget("Widget", Widget, FText(), true));
+}
+
+bool UFlowGraphNode::CanAcceptSubNodeAsChild(const UFlowGraphNode& OtherSubNode, const TSet<const UEdGraphNode*>& AllRootSubNodesToPaste, FString* OutReasonString) const
+{
+	const UFlowNodeBase* OtherFlowNodeSubNode = OtherSubNode.NodeInstance;
+
+	if (!OtherFlowNodeSubNode)
+	{
+		if (OutReasonString)
+		{
+			*OutReasonString = TEXT("Editor node is missing a runtime AddOn instance");
+		}
+
+		return false;
+	}
+
+	if (IsAncestorNode(OtherSubNode))
+	{
+		if (OutReasonString)
+		{
+			*OutReasonString = TEXT("Cannot be a AddOn of one of our own AddOns");
+		}
+
+		return false;
+	}
+
+	check(OtherFlowNodeSubNode);
+	const UFlowNodeAddOn* AddOnToConsider = Cast<UFlowNodeAddOn>(OtherFlowNodeSubNode);
+
+	// Build the array of other root AddOns that will also be added as children as an atomic operation (eg, multi-paste)
+	TArray<UFlowNodeAddOn*> OtherAddOnsToPaste;
+
+	for (TSet<const UEdGraphNode*>::TConstIterator It(AllRootSubNodesToPaste); It; ++It)
+	{
+		const UFlowGraphNode* NodeToPaste = Cast<UFlowGraphNode>(*It);
+		UFlowNodeAddOn* AddOnToPaste = Cast<UFlowNodeAddOn>(NodeToPaste->NodeInstance);
+
+		if (IsValid(AddOnToPaste) && AddOnToPaste != AddOnToConsider)
+		{
+			OtherAddOnsToPaste.Add(AddOnToPaste);
+		}
+	}
+
+	const UFlowNodeBase* ThisFlowNodeBase = NodeInstance;
+	const EFlowAddOnAcceptResult AcceptResult = ThisFlowNodeBase->CheckAcceptFlowNodeAddOnChild(AddOnToConsider, OtherAddOnsToPaste);
+
+	// Undetermined and Reject both count as Rejection, only TentativeAccept is an 'accept' result
+
+	if (AcceptResult == EFlowAddOnAcceptResult::TentativeAccept)
+	{
+		FLOW_ASSERT_ENUM_MAX(EFlowAddOnAcceptResult, 3);
+
+		return true;
+	}
+
+	if (OutReasonString)
+	{
+		*OutReasonString = FString::Printf(TEXT("%s cannot accept AddOn type %s"), *ThisFlowNodeBase->GetClass()->GetName(), *OtherFlowNodeSubNode->GetClass()->GetName());
+	}
+
+	return false;
+}
+
+bool UFlowGraphNode::IsAncestorNode(const UFlowGraphNode& OtherNode) const
+{
+	const UFlowGraphNode* CurParentNode = ParentNode;
+	while (CurParentNode)
+	{
+		if (CurParentNode == &OtherNode)
+		{
+			return true;
+		}
+
+		CurParentNode = CurParentNode->ParentNode;
+	}
+
+	return false;
+}
+
+void UFlowGraphNode::RebuildPinArraysOnLoad()
+{
+	for (UEdGraphPin* Pin : Pins)
+	{
+		switch (Pin->Direction)
+		{
+			case EGPD_Input:
+				InputPins.Add(Pin);
+				break;
+			case EGPD_Output:
+				OutputPins.Add(Pin);
+				break;
+			default:
+				UE_LOG(LogFlow, Error, TEXT("Encountered Pin with invalid direction!"));
+		}
+	}
+}
+
+UFlowGraph* UFlowGraphNode::GetFlowGraph() const
+{
+	return CastChecked<UFlowGraph>(GetGraph());
+}
+
+UFlowAsset* UFlowGraphNode::GetFlowAsset() const
+{
+	if (const UFlowGraph* FlowGraph = GetFlowGraph())
+	{
+		if (UFlowAsset* FlowAsset = FlowGraph->GetFlowAsset())
+		{
+			return FlowAsset;
+		}
+	}
+
+	return nullptr;
+}
+
 FString UFlowGraphNode::GetNodeDescription() const
 {
-	if (NodeInstance && (GEditor->PlayWorld == nullptr || UFlowGraphEditorSettings::Get()->bShowNodeDescriptionWhilePlaying))
+	if (NodeInstance && (GEditor->PlayWorld == nullptr || GetDefault<UFlowGraphEditorSettings>()->bShowNodeDescriptionWhilePlaying))
 	{
-		return NodeInstance->GetNodeDescription();
+		const UFlowGraphEditorSettings* GraphEditorSettings = GetDefault<UFlowGraphEditorSettings>();
+		if (GEditor->PlayWorld == nullptr || GraphEditorSettings->bShowNodeDescriptionWhilePlaying)
+		{
+			FString Result = NodeInstance->GetNodeDescription();
+
+			if (GraphEditorSettings->bShowAddonDescriptions)
+			{
+				FString AddonDescriptions = NodeInstance->GetAddOnDescriptions();
+				if (!AddonDescriptions.IsEmpty())
+				{
+					return Result.Append(LINE_TERMINATOR).Append(AddonDescriptions);
+				}
+			}
+
+			return Result;
+		}
 	}
 
 	return FString();
@@ -770,7 +1001,7 @@ FLinearColor UFlowGraphNode::GetStatusBackgroundColor() const
 		}
 	}
 
-	return UFlowGraphSettings::Get()->NodeStatusBackground;
+	return GetDefault<UFlowGraphSettings>()->NodeStatusBackground;
 }
 
 bool UFlowGraphNode::IsContentPreloaded() const
@@ -779,7 +1010,7 @@ bool UFlowGraphNode::IsContentPreloaded() const
 	{
 		if (const UFlowNode* InspectedInstance = FlowNode->GetInspectedInstance())
 		{
-			return InspectedInstance->bPreloaded;
+			return InspectedInstance->IsContentPreloaded();
 		}
 	}
 
@@ -801,7 +1032,8 @@ void UFlowGraphNode::JumpToDefinition() const
 {
 	if (NodeInstance)
 	{
-		if (NodeInstance->GetClass()->IsNative())
+		// Script classes (e.g. Angelscript) aren't native and have no Blueprint, but navigate to source like native classes
+		if (NodeInstance->GetClass()->ClassGeneratedBy == nullptr)
 		{
 			if (FSourceCodeNavigation::CanNavigateToClass(NodeInstance->GetClass()))
 			{
@@ -836,6 +1068,283 @@ bool UFlowGraphNode::SupportsCommentBubble() const
 	return Super::SupportsCommentBubble();
 }
 
+void UFlowGraphNode::OnNodeDoubleClicked() const
+{
+	UFlowNodeBase* FlowNodeBase = GetFlowNodeBase();
+	if (IsValid(FlowNodeBase))
+	{
+		const EFlowNodeDoubleClickTarget DoubleClickTarget = GetDefault<UFlowGraphEditorSettings>()->NodeDoubleClickTarget;
+		if (DoubleClickTarget == EFlowNodeDoubleClickTarget::NodeDefinition)
+		{
+			JumpToDefinition();
+		}
+		else
+		{
+			FString AssetPath;
+			UObject* AssetToEdit = nullptr;
+			if (UFlowNode* FlowNode = Cast<UFlowNode>(FlowNodeBase))
+			{
+				AssetPath = FlowNode->GetAssetPath();
+				AssetToEdit = FlowNode->GetAssetToEdit();
+			}
+
+			if (!AssetPath.IsEmpty())
+			{
+				GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(AssetPath);
+			}
+			else if (AssetToEdit)
+			{
+				GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(AssetToEdit);
+
+				if (GEditor->PlayWorld != nullptr)
+				{
+					OnNodeDoubleClickedInPIE();
+				}
+			}
+			else if (DoubleClickTarget == EFlowNodeDoubleClickTarget::PrimaryAssetOrNodeDefinition)
+			{
+				JumpToDefinition();
+			}
+		}
+	}
+}
+
+bool UFlowGraphNode::HasErrors() const
+{
+	return ErrorMessage.Len() > 0 || !IsValid(NodeInstance);
+}
+
+void UFlowGraphNode::ValidateGraphNode(FFlowMessageLog& MessageLog) const
+{
+	// Verify that all input data pin connections are legal
+
+	if (!NodeInstance)
+	{
+		// Missing the node instance!
+		MessageLog.Error<UFlowNode>(TEXT("FlowGraphNode is missing its UFlowNode instance!"), nullptr);
+		return;
+	}
+
+	const UFlowGraphSchema* Schema = CastChecked<UFlowGraphSchema>(GetSchema());
+	for (const UEdGraphPin* EdGraphPin : InputPins)
+	{
+		if (FFlowPin::IsExecPinCategory(EdGraphPin->PinType.PinCategory))
+		{
+			continue;
+		}
+
+		if (!EdGraphPin->HasAnyConnections())
+		{
+			continue;
+		}
+
+		for (UEdGraphPin* const ConnectedPin : EdGraphPin->LinkedTo)
+		{
+			const FPinConnectionResponse Response = Schema->CanCreateConnection(ConnectedPin, EdGraphPin);
+
+			if (!Response.CanSafeConnect())
+			{
+				MessageLog.Error<UFlowNodeBase>(*FString::Printf(TEXT("Pin %s has invalid connection: %s"), *EdGraphPin->GetName(), *Response.Message.ToString()), NodeInstance);
+			}
+		}
+	}
+}
+
+bool UFlowGraphNode::CanReconstructNode() const
+{
+	// Global states that should prevent ReconstructNode from running
+	if (GIsTransacting || bIsReconstructingNode || bIsDestroyingNode)
+	{
+		return false;
+	}
+
+	// This should never happen
+	if (!ensureMsgf(IsValid(NodeInstance), TEXT("FlowGraphNode has no NodeInstance, graph may be corrupt! Flow Asset: %s"), *GetFlowAsset()->GetName()))
+	{
+		return false;
+	}
+
+	// This should never happen
+	if (!ensureMsgf(IsValid(GetGraph()), TEXT("FlowGraphNode has no owner graph, graph may be corrupt! Flow Node Instance: %s"), *NodeInstance->GetName()))
+	{
+		return false;
+	}
+
+	// Don't do anything if the Flow Graph is preventing it
+	if (const UFlowGraph* FlowGraph = GetFlowGraph())
+	{
+		if (FlowGraph->IsSavingGraph())
+		{
+			return false;
+		}
+
+		if (FlowGraph->IsLocked())
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool UFlowGraphNode::TryUpdateNodePins(TMap<FName, FName>& OutAutoDataPinNameRemap) const
+{
+	OutAutoDataPinNameRemap.Reset();
+
+	UFlowNode* FlowNodeInstance = Cast<UFlowNode>(NodeInstance);
+	if (!IsValid(FlowNodeInstance))
+	{
+		// default to having changed because we don't have a way to confirm that the pins have remained intact.
+		return true;
+	}
+
+	// Ensure the AddOns for this FlowNode have their FlowNode pointer set
+	FlowNodeInstance->EnsureAddOnFlowNodePointersForEditor();
+
+	// Attempt to update auto-generated pins
+	// This must be called first, it updates the underlying data for data pins of the Flow Node
+	const bool bAutoDataPinsChanged = FlowNodeInstance->TryUpdateAutoDataPins();
+
+	// Array indices locate current providers only. They must never infer identity across a reorder or insertion.
+	FFlowDataPinValueOwnerCollection ValueOwners;
+	FlowNodeInstance->GatherDataPinValueOwnerCollection(ValueOwners);
+	for (const FFlowPin& CurrentPin : FlowNodeInstance->AutoInputDataPins)
+	{
+		const FFlowPinPropertySource* Source = FlowNodeInstance->MapDataPinNameToPropertySource.Find(CurrentPin.PinName);
+		if (!Source || !ValueOwners.GetValueOwners().IsValidIndex(Source->ValueOwnerIndex))
+		{
+			continue;
+		}
+
+		const UFlowNodeBase* Provider = Cast<UFlowNodeBase>(
+			ValueOwners.GetValueOwners()[Source->ValueOwnerIndex].GetValueOwnerAsObject());
+		if (!Provider || !Provider->GetPreviousGuidForPinRemapping().IsValid()
+			|| CurrentPin.PinName != FFlowAutoDataPinsWorkingData::MakeDistinctInputPinName(
+				Provider->GetGuid(), Source->PropertyName))
+		{
+			continue;
+		}
+
+		const FName PreviousPinName = FFlowAutoDataPinsWorkingData::MakeDistinctInputPinName(
+			Provider->GetPreviousGuidForPinRemapping(), Source->PropertyName);
+
+		// RegisterNode can refresh runtime pins before reconstruction; the graph still holds the copied names.
+		if (FindPin(PreviousPinName, EGPD_Input)
+			&& !UFlowNodeBase::FindFlowPinByName(PreviousPinName, FlowNodeInstance->AutoInputDataPins))
+		{
+			OutAutoDataPinNameRemap.Add(PreviousPinName, CurrentPin.PinName);
+		}
+	}
+
+	for (FFlowDataPinValueOwner& ValueOwner : ValueOwners.GetValueOwners())
+	{
+		if (UFlowNodeBase* Provider = Cast<UFlowNodeBase>(ValueOwner.GetValueOwnerAsObject()))
+		{
+			Provider->ClearPreviousGuidForPinRemapping();
+		}
+	}
+
+	// these check would be all ignored if a full reconstruction has been requested
+	if (!bNeedsFullReconstruction)
+	{
+		bool bLoadingGraph = false;
+		if (const UFlowGraph* FlowGraph = GetFlowGraph())
+		{
+			bLoadingGraph = FlowGraph->IsLoadingGraph();
+		}
+
+		// Confirm that we should be refreshing context pins
+		const bool bShouldRefreshContextPins = SupportsContextPins() && (!bLoadingGraph || NodeInstance->CanRefreshContextPinsOnLoad() || bAutoDataPinsChanged);
+		if (!bShouldRefreshContextPins)
+		{
+			return false;
+		}
+	}
+
+	// ------------
+	// Get all pins of the FlowNode itself
+	const UFlowNode* FlowNodeCDO = FlowNodeInstance->GetClass()->GetDefaultObject<UFlowNode>();
+	check(IsValid(FlowNodeCDO));
+
+	// Fix up old pins on the CDO
+	UFlowNode* MutableCDO = const_cast<UFlowNode*>(FlowNodeCDO);
+	MutableCDO->EnsureAddOnFlowNodePointersForEditor();
+	MutableCDO->FixupDataPinTypes();
+
+	const bool bIsRerouteGraphNode = (Cast<UFlowGraphNode_Reroute>(this) != nullptr);
+
+	// We grab basic built-in input/output pins from:
+	// - CDO for regular nodes
+	// - INSTANCE for reroute nodes (reroute pins are adaptive and may legitimately differ from CDO defaults)
+	TArray<FFlowPin> RequiredNodeInputPins = bIsRerouteGraphNode ? FlowNodeInstance->GetInputPins() : FlowNodeCDO->GetInputPins();
+	RequiredNodeInputPins.Append(FlowNodeInstance->GetContextInputs());
+	CleanInvalidPins(RequiredNodeInputPins);
+
+	TArray<FFlowPin> RequiredNodeOutputPins = bIsRerouteGraphNode ? FlowNodeInstance->GetOutputPins() : FlowNodeCDO->GetOutputPins();
+	RequiredNodeOutputPins.Append(FlowNodeInstance->GetContextOutputs());
+	CleanInvalidPins(RequiredNodeOutputPins);
+
+	// ------------
+	// Get all existing pins of the flow node instance
+	TArray<FFlowPin> ExistingNodeInputPins = FlowNodeInstance->GetInputPins();
+	CleanInvalidPins(ExistingNodeInputPins);
+
+	TArray<FFlowPin> ExistingNodeOutputPins = FlowNodeInstance->GetOutputPins();
+	CleanInvalidPins(ExistingNodeOutputPins);
+
+	// ------------
+	// If required pins don't match existing pins, brute force replace them
+	// (unless the node allows user added inputs/outputs, in which case we cannot destroy them)
+
+	bool bPinsChanged = false;
+
+	if (!FlowNodeInstance->CanUserAddInput() && !CheckPinsMatch(RequiredNodeInputPins, ExistingNodeInputPins))
+	{
+		FlowNodeInstance->Modify();
+
+		FlowNodeInstance->InputPins.Empty(RequiredNodeInputPins.Num());
+		FlowNodeInstance->AddInputPins(RequiredNodeInputPins); // We could just copy it, but this function could do more things one day
+
+		bPinsChanged = true;
+	}
+
+	if (!FlowNodeInstance->CanUserAddOutput() && !CheckPinsMatch(RequiredNodeOutputPins, ExistingNodeOutputPins))
+	{
+		FlowNodeInstance->Modify();
+
+		FlowNodeInstance->OutputPins.Empty(RequiredNodeOutputPins.Num());
+		FlowNodeInstance->AddOutputPins(RequiredNodeOutputPins); // We could just copy it, but this function could do more things one day
+
+		bPinsChanged = true;
+	}
+
+	return bPinsChanged;
+}
+
+bool UFlowGraphNode::CheckGraphPinsMatchNodePins() const
+{
+	const UFlowNode* FlowNodeInstance = Cast<UFlowNode>(NodeInstance);
+	if (!IsValid(FlowNodeInstance))
+	{
+		return false;
+	}
+
+	// Get the existing node pins - invalid pins need to be stripped from the check
+	TArray<FFlowPin> ExistingNodeInputPins = FlowNodeInstance->GetInputPins();
+	CleanInvalidPins(ExistingNodeInputPins);
+	TArray<FFlowPin> ExistingNodeOutputPins = FlowNodeInstance->GetOutputPins();
+	CleanInvalidPins(ExistingNodeOutputPins);
+
+	// Get the current FlowGraphNode pins list - orphaned pins need to be stripped from the check
+	TArray<UEdGraphPin*> ExistingGraphInputPins = InputPins;
+	CleanInvalidPins(ExistingGraphInputPins);
+	TArray<UEdGraphPin*> ExistingGraphOutputPins = OutputPins;
+	CleanInvalidPins(ExistingGraphOutputPins);
+
+	return CheckPinsMatch(ExistingGraphInputPins, ExistingNodeInputPins, EGPD_Input)
+		&& CheckPinsMatch(ExistingGraphOutputPins, ExistingNodeOutputPins, EGPD_Output);
+}
+
 void UFlowGraphNode::CreateInputPin(const FFlowPin& FlowPin, const int32 Index /*= INDEX_NONE*/)
 {
 	if (FlowPin.PinName.IsNone())
@@ -843,13 +1352,11 @@ void UFlowGraphNode::CreateInputPin(const FFlowPin& FlowPin, const int32 Index /
 		return;
 	}
 
-	const FName PinCategory = GetPinCategoryFromFlowPin(FlowPin);
-	const FName PinSubCategory = NAME_None;
-	UObject* PinSubCategoryObject = FlowPin.GetPinSubCategoryObject().Get();
-	constexpr bool bIsReference = false;
+	const FEdGraphPinType EdGraphPinType = FlowPin.BuildEdGraphPinType();
 
-	const FEdGraphPinType PinType = FEdGraphPinType(PinCategory, PinSubCategory, PinSubCategoryObject, EPinContainerType::None, bIsReference, FEdGraphTerminalType());
-	UEdGraphPin* NewPin = CreatePin(EGPD_Input, PinType, FlowPin.PinName, Index);
+	check(!EdGraphPinType.PinCategory.IsNone());
+
+	UEdGraphPin* NewPin = CreatePin(EGPD_Input, EdGraphPinType, FlowPin.PinName, Index);
 	check(NewPin);
 
 	if (!FlowPin.PinFriendlyName.IsEmpty())
@@ -870,13 +1377,10 @@ void UFlowGraphNode::CreateOutputPin(const FFlowPin& FlowPin, const int32 Index 
 		return;
 	}
 
-	const FName PinCategory = GetPinCategoryFromFlowPin(FlowPin);
-	const FName PinSubCategory = NAME_None;
-	UObject* PinSubCategoryObject = FlowPin.GetPinSubCategoryObject().Get();
-	constexpr bool bIsReference = false;
+	const FEdGraphPinType EdGraphPinType = FlowPin.BuildEdGraphPinType();
+	check(!EdGraphPinType.PinCategory.IsNone());
 
-	const FEdGraphPinType PinType = FEdGraphPinType(PinCategory, PinSubCategory, PinSubCategoryObject, EPinContainerType::None, bIsReference, FEdGraphTerminalType());
-	UEdGraphPin* NewPin = CreatePin(EGPD_Output, PinType, FlowPin.PinName, Index);
+	UEdGraphPin* NewPin = CreatePin(EGPD_Output, EdGraphPinType, FlowPin.PinName, Index);
 	check(NewPin);
 
 	if (!FlowPin.PinFriendlyName.IsEmpty())
@@ -1030,8 +1534,10 @@ void UFlowGraphNode::GetPinHoverText(const UEdGraphPin& Pin, FString& HoverTextO
 	// start with the default hover text (from the pin's tool-tip)
 	Super::GetPinHoverText(Pin, HoverTextOut);
 
+	const bool bHasValidPlayWorld = IsValid(GEditor->PlayWorld);
+
 	// add information on pin activations
-	if (GEditor->PlayWorld)
+	if (bHasValidPlayWorld)
 	{
 		if (const UFlowNode* InspectedNodeInstance = GetInspectedNodeInstance())
 		{
@@ -1040,18 +1546,21 @@ void UFlowGraphNode::GetPinHoverText(const UEdGraphPin& Pin, FString& HoverTextO
 				HoverTextOut.Append(LINE_TERMINATOR).Append(LINE_TERMINATOR);
 			}
 
-			const TArray<FPinRecord>& PinRecords = InspectedNodeInstance->GetPinRecords(Pin.PinName, Pin.Direction);
-			if (PinRecords.Num() == 0)
-			{
-				HoverTextOut.Append(FPinRecord::NoActivations);
-			}
-			else
+			int32 TotalPinRecords = 0;
+			const TArray<FPinRecord>& PinRecords = InspectedNodeInstance->GetPinRecords(Pin.PinName, Pin.Direction, TotalPinRecords);
+			const int32 StartIndexOffset = TotalPinRecords > PinRecords.Num() ? TotalPinRecords - PinRecords.Num() : 0;
+			if (PinRecords.Num() > 0)
 			{
 				HoverTextOut.Append(FPinRecord::PinActivations);
+				if (StartIndexOffset > 0)
+				{
+					HoverTextOut.Append(LINE_TERMINATOR);
+					HoverTextOut.Appendf(TEXT("... [%d lines hidden] ..."), StartIndexOffset);
+				}
 				for (int32 i = 0; i < PinRecords.Num(); i++)
 				{
 					HoverTextOut.Append(LINE_TERMINATOR);
-					HoverTextOut.Appendf(TEXT("%d) %s"), i + 1, *PinRecords[i].HumanReadableTime);
+					HoverTextOut.Appendf(TEXT("%d) %s"), StartIndexOffset + i + 1, *PinRecords[i].HumanReadableTime);
 
 					switch (PinRecords[i].ActivationType)
 					{
@@ -1069,11 +1578,50 @@ void UFlowGraphNode::GetPinHoverText(const UEdGraphPin& Pin, FString& HoverTextO
 			}
 		}
 	}
-}
 
-const FName& UFlowGraphNode::GetPinCategoryFromFlowPin(const FFlowPin& FlowPin)
-{
-	return FFlowPin::GetPinCategoryFromPinType(FlowPin.GetPinType());
+	// add information on data pin values (only for data pins)
+	const bool bIsDataPinCategory = !FFlowPin::IsExecPinCategory(Pin.PinType.PinCategory);
+	if (bIsDataPinCategory)
+	{
+		const UEdGraphPin* GraphPinObj = &Pin;
+
+		// Prefer showing runtime values when PIE (consistent with activation history)
+		const UFlowNodeBase* FlowNodeBase = GetFlowNodeBase();
+
+		if (bHasValidPlayWorld)
+		{
+			FlowNodeBase = GetInspectedNodeInstance();
+		}
+
+		FFlowDataPinResult DataResult(EFlowDataPinResolveResult::FailedNullFlowNodeBase);
+
+		if (IsValid(FlowNodeBase))
+		{
+			DataResult = FlowNodeBase->TryResolveDataPin(GraphPinObj->PinName);
+		}
+
+		FString ValueString;
+
+		if (FlowPinType::IsSuccess(DataResult.Result) && DataResult.ResultValue.IsValid())
+		{
+			const FFlowDataPinValue& Value = DataResult.ResultValue.Get<FFlowDataPinValue>();
+			if (!Value.GetDebugString(ValueString))
+			{
+				ValueString = TEXT("<unformattable>");
+			}
+		}
+		else
+		{
+			ValueString = TEXT("<unresolved>");
+		}
+
+		if (!HoverTextOut.IsEmpty())
+		{
+			HoverTextOut.Append(LINE_TERMINATOR).Append(LINE_TERMINATOR);
+		}
+
+		HoverTextOut.Appendf(TEXT("Value: %s"), *ValueString);
+	}
 }
 
 void UFlowGraphNode::ForcePinActivation(const FEdGraphPinReference PinReference) const
@@ -1083,6 +1631,10 @@ void UFlowGraphNode::ForcePinActivation(const FEdGraphPinReference PinReference)
 	{
 		return;
 	}
+
+	// Editor UI runs with the editor world as GWorld.
+	// Without this, soft pointers would resolve to editor objects and actors would spawn in the editor world.
+	FScopedConditionalWorldSwitcher WorldSwitcher(InspectedNodeInstance->GetWorld());
 
 	if (const UEdGraphPin* FoundPin = PinReference.Get())
 	{
@@ -1101,8 +1653,10 @@ void UFlowGraphNode::ForcePinActivation(const FEdGraphPinReference PinReference)
 
 void UFlowGraphNode::SetSignalMode(const EFlowSignalMode Mode)
 {
-	if (UFlowNode* FlowNode = Cast<UFlowNode>(NodeInstance))
+	UFlowNode* FlowNode = Cast<UFlowNode>(NodeInstance);
+	if (FlowNode && FlowNode->SignalMode != Mode)
 	{
+		FlowNode->Modify();
 		FlowNode->SignalMode = Mode;
 		OnSignalModeChanged.ExecuteIfBound();
 	}
@@ -1133,129 +1687,22 @@ bool UFlowGraphNode::CanSetSignalMode(const EFlowSignalMode Mode) const
 	return FlowNode ? (FlowNode->AllowedSignalModes.Contains(Mode) && FlowNode->SignalMode != Mode) : false;
 }
 
-void UFlowGraphNode::InitializeInstance()
+void UFlowGraphNode::DestroyNode()
 {
-	check(NodeInstance);
-
-	// link editor and runtime nodes together
-	NodeInstance->SetGraphNode(this);
-}
-
-void UFlowGraphNode::PostEditUndo()
-{
-	UEdGraphNode::PostEditUndo();
-	ResetNodeOwner();
+	bIsDestroyingNode = true;
 
 	if (ParentNode)
 	{
-		ParentNode->SubNodes.AddUnique(this);
-
+		ParentNode->RemoveSubNode(this);
 		ParentNode->RebuildRuntimeAddOnsFromEditorSubNodes();
 	}
 	else
 	{
 		RebuildRuntimeAddOnsFromEditorSubNodes();
 	}
-}
 
-UFlowAsset* UFlowGraphNode::GetFlowAsset() const
-{
-	if (const UFlowGraph* FlowGraph = GetFlowGraph())
-	{
-		if (UFlowAsset* FlowAsset = FlowGraph->GetFlowAsset())
-		{
-			return FlowAsset;
-		}
-	}
-
-	return nullptr;
-}
-
-void UFlowGraphNode::LogError(const FString& MessageToLog, const UFlowNodeBase* FlowNodeBase) const
-{
-	if (const UFlowAsset* FlowAsset = GetFlowAsset())
-	{
-		FlowAsset->LogError(MessageToLog, FlowNodeBase);
-	}
-}
-
-void UFlowGraphNode::ResetNodeOwner()
-{
-	if (NodeInstance)
-	{
-		const UEdGraph* Graph = GetGraph();
-		UObject* GraphOwner = Graph ? Graph->GetOuter() : nullptr;
-
-		NodeInstance->Rename(nullptr, GraphOwner, REN_DontCreateRedirectors | REN_DoNotDirty);
-		NodeInstance->ClearFlags(RF_Transient);
-
-		for (const TObjectPtr<UFlowGraphNode>& SubNode : SubNodes)
-		{
-			SubNode->ResetNodeOwner();
-		}
-	}
-}
-
-FText UFlowGraphNode::GetDescription() const
-{
-	FString StoredClassName = NodeInstanceClass.GetAssetName();
-	StoredClassName.RemoveFromEnd(TEXT("_C"));
-
-	return FText::Format(LOCTEXT("NodeClassError", "Class {0} not found, make sure it's saved!"), FText::FromString(StoredClassName));
-}
-
-UEdGraphPin* UFlowGraphNode::GetInputPin(int32 InputIndex) const
-{
-	check(InputIndex >= 0);
-
-	for (int32 PinIndex = 0, FoundInputs = 0; PinIndex < Pins.Num(); PinIndex++)
-	{
-		if (Pins[PinIndex]->Direction == EGPD_Input)
-		{
-			if (InputIndex == FoundInputs)
-			{
-				return Pins[PinIndex];
-			}
-			else
-			{
-				FoundInputs++;
-			}
-		}
-	}
-
-	return nullptr;
-}
-
-UEdGraphPin* UFlowGraphNode::GetOutputPin(int32 InputIndex) const
-{
-	check(InputIndex >= 0);
-
-	for (int32 PinIndex = 0, FoundInputs = 0; PinIndex < Pins.Num(); PinIndex++)
-	{
-		if (Pins[PinIndex]->Direction == EGPD_Output)
-		{
-			if (InputIndex == FoundInputs)
-			{
-				return Pins[PinIndex];
-			}
-			else
-			{
-				FoundInputs++;
-			}
-		}
-	}
-
-	return nullptr;
-}
-
-UFlowGraph* UFlowGraphNode::GetFlowGraph() const
-{
-	return CastChecked<UFlowGraph>(GetGraph());
-}
-
-bool UFlowGraphNode::IsSubNode() const
-{
-	return bIsSubNode || (ParentNode != nullptr);
+	Super::DestroyNode();
+	bIsDestroyingNode = false;
 }
 
 void UFlowGraphNode::NodeConnectionListChanged()
@@ -1267,6 +1714,33 @@ void UFlowGraphNode::NodeConnectionListChanged()
 		Graph->GetFlowAsset()->HarvestNodeConnections(Cast<UFlowNode>(GetFlowNodeBase()));
 		Graph->NotifyNodeChanged(this);
 	}
+}
+
+void UFlowGraphNode::FindDiffs(UEdGraphNode* OtherNode, FDiffResults& Results)
+{
+	Super::FindDiffs(OtherNode, Results);
+
+	const UFlowGraphNode* OtherGraphNode = Cast<UFlowGraphNode>(OtherNode);
+	if (!IsValid(OtherGraphNode))
+	{
+		return;
+	}
+
+	if (NodeInstance && OtherGraphNode->NodeInstance)
+	{
+		FDiffSingleResult Diff;
+		Diff.Diff = EDiffType::NODE_PROPERTY;
+		Diff.Node1 = this;
+		Diff.Node2 = OtherNode;
+		Diff.Object1 = NodeInstance;
+		Diff.Object2 = OtherGraphNode->NodeInstance;
+		Diff.ToolTip = LOCTEXT("DIF_NodeInstancePropertyToolTip", "A property of the node instance has changed");
+		Diff.Category = EDiffType::MODIFICATION;
+
+		DiffProperties(NodeInstance->GetClass(), OtherGraphNode->NodeInstance->GetClass(), NodeInstance, OtherGraphNode->NodeInstance, Results, Diff);
+	}
+
+	DiffSubNodes(LOCTEXT("AddOnDiffDisplayName", "AddOn"), SubNodes, OtherGraphNode->SubNodes, Results);
 }
 
 FString UFlowGraphNode::GetPropertyNameAndValueForDiff(const FProperty* Prop, const uint8* PropertyAddr) const
@@ -1285,9 +1759,50 @@ void UFlowGraphNode::SetParentNodeForSubNode(UFlowGraphNode* InParentNode)
 	ParentNode = InParentNode;
 }
 
-void UFlowGraphNode::RebuildRuntimeAddOnsFromEditorSubNodes()
+UFlowGraphNode* UFlowGraphNode::GetRootFlowGraphNode() const
 {
-	// Whenever we change the SubNodes array, we need to mirror the changes 
+	UFlowGraphNode* Root = const_cast<UFlowGraphNode*>(this);
+	while (IsValid(Root) && Root->ParentNode)
+	{
+		Root = Root->ParentNode;
+	}
+
+	return Root;
+}
+
+void UFlowGraphNode::RequestReconstructOnRootFlowNode() const
+{
+	// Preferred path: ask the runtime AddOn to request reconstruction on its owning FlowNode.
+	// This is important because it resolves the correct owning FlowNode even for AddOn-inside-AddOn.
+	if (const UFlowNodeAddOn* ThisAsAddOn = Cast<UFlowNodeAddOn>(NodeInstance))
+	{
+		ThisAsAddOn->RequestReconstructionOnOwningFlowNode();
+
+		return;
+	}
+
+	// Fallback: if we're already a root FlowNode, reconstruct directly.
+	UFlowGraphNode* RootGraphNode = GetRootFlowGraphNode();
+	if (!IsValid(RootGraphNode))
+	{
+		return;
+	}
+
+	if (Cast<UFlowNode>(RootGraphNode->NodeInstance))
+	{
+		RootGraphNode->MarkNeedsFullReconstruction();
+		RootGraphNode->ReconstructNode();
+
+		if (UEdGraph* Graph = RootGraphNode->GetGraph())
+		{
+			Graph->NotifyNodeChanged(RootGraphNode);
+		}
+	}
+}
+
+void UFlowGraphNode::RebuildRuntimeAddOnsFromEditorSubNodes(bool bForceReconstructNode)
+{
+	// Whenever we change the SubNodes array, we need to mirror the changes
 	// across to the AddOns array in the runtime instance data
 
 	if (IsValid(NodeInstance))
@@ -1330,35 +1845,21 @@ void UFlowGraphNode::RebuildRuntimeAddOnsFromEditorSubNodes()
 	// Reconstruct the context pins for all flow nodes after their AddOns have been processed
 	if (IsValid(NodeInstance) && NodeInstance->IsA<UFlowNode>())
 	{
-		ReconstructNode();
+		static thread_local bool bIsRebuildingForThisThread = false;
+
+		if (!bIsRebuildingForThisThread)
+		{
+			TGuardValue<bool> GuardIsRebuilding(bIsRebuildingForThisThread, true);
+
+			if (bForceReconstructNode)
+			{
+				MarkNeedsFullReconstruction();
+			}
+
+			// Now rebuild the EdGraphNode pins to match the updated FlowNode state.
+			ReconstructNode();
+		}
 	}
-}
-
-void UFlowGraphNode::FindDiffs(UEdGraphNode* OtherNode, FDiffResults& Results)
-{
-	Super::FindDiffs(OtherNode, Results);
-
-	const UFlowGraphNode* OtherGraphNode = Cast<UFlowGraphNode>(OtherNode);
-	if (!IsValid(OtherGraphNode))
-	{
-		return;
-	}
-
-	if (NodeInstance && OtherGraphNode->NodeInstance)
-	{
-		FDiffSingleResult Diff;
-		Diff.Diff = EDiffType::NODE_PROPERTY;
-		Diff.Node1 = this;
-		Diff.Node2 = OtherNode;
-		Diff.Object1 = NodeInstance;
-		Diff.Object2 = OtherGraphNode->NodeInstance;
-		Diff.ToolTip = LOCTEXT("DIF_NodeInstancePropertyToolTip", "A property of the node instance has changed");
-		Diff.Category = EDiffType::MODIFICATION;
-
-		DiffProperties(NodeInstance->GetClass(), OtherGraphNode->NodeInstance->GetClass(), NodeInstance, OtherGraphNode->NodeInstance, Results, Diff);
-	}
-
-	DiffSubNodes(LOCTEXT("AddOnDiffDisplayName", "AddOn"), SubNodes, OtherGraphNode->SubNodes, Results);
 }
 
 void UFlowGraphNode::DiffSubNodes(const FText& NodeTypeDisplayName, const TArray<UFlowGraphNode*>& LhsSubNodes, const TArray<UFlowGraphNode*>& RhsSubNodes, FDiffResults& Results)
@@ -1429,11 +1930,86 @@ void UFlowGraphNode::DiffSubNodes(const FText& NodeTypeDisplayName, const TArray
 	}
 }
 
-void UFlowGraphNode::AddSubNode(UFlowGraphNode* SubNode, class UEdGraph* ParentGraph)
+void UFlowGraphNode::PostEditUndo()
+{
+	UEdGraphNode::PostEditUndo();
+	ResetNodeOwner();
+
+	if (ParentNode)
+	{
+		ParentNode->SubNodes.AddUnique(this);
+
+		ParentNode->RebuildRuntimeAddOnsFromEditorSubNodes();
+	}
+	else
+	{
+		RebuildRuntimeAddOnsFromEditorSubNodes();
+	}
+}
+
+UEdGraphPin* UFlowGraphNode::GetInputPin(int32 InputIndex) const
+{
+	check(InputIndex >= 0);
+
+	for (int32 PinIndex = 0, FoundInputs = 0; PinIndex < Pins.Num(); PinIndex++)
+	{
+		if (Pins[PinIndex]->Direction == EGPD_Input)
+		{
+			if (InputIndex == FoundInputs)
+			{
+				return Pins[PinIndex];
+			}
+			else
+			{
+				FoundInputs++;
+			}
+		}
+	}
+
+	return nullptr;
+}
+
+UEdGraphPin* UFlowGraphNode::GetOutputPin(int32 InputIndex) const
+{
+	check(InputIndex >= 0);
+
+	for (int32 PinIndex = 0, FoundInputs = 0; PinIndex < Pins.Num(); PinIndex++)
+	{
+		if (Pins[PinIndex]->Direction == EGPD_Output)
+		{
+			if (InputIndex == FoundInputs)
+			{
+				return Pins[PinIndex];
+			}
+			else
+			{
+				FoundInputs++;
+			}
+		}
+	}
+
+	return nullptr;
+}
+
+FText UFlowGraphNode::GetDescription() const
+{
+	FString StoredClassName = NodeInstanceClass.GetAssetName();
+	StoredClassName.RemoveFromEnd(TEXT("_C"));
+
+	return FText::Format(LOCTEXT("NodeClassError", "Class {0} not found, make sure it's saved!"), FText::FromString(StoredClassName));
+}
+
+void UFlowGraphNode::AddSubNode(UFlowGraphNode* SubNode)
+{
+	AddSubNode(SubNode, GetGraph());
+}
+
+void UFlowGraphNode::AddSubNode(UFlowGraphNode* SubNode, UEdGraph* ParentGraph)
 {
 	const FScopedTransaction Transaction(LOCTEXT("AddNode", "Add Node"));
-	ParentGraph->Modify();
 	Modify();
+
+	ParentGraph->Modify();
 
 	SubNode->SetFlags(RF_Transactional);
 
@@ -1443,6 +2019,7 @@ void UFlowGraphNode::AddSubNode(UFlowGraphNode* SubNode, class UEdGraph* ParentG
 
 	SubNode->CreateNewGuid();
 	SubNode->PostPlacedNewNode();
+
 	SubNode->AllocateDefaultPins();
 	SubNode->AutowireNewNode(nullptr);
 
@@ -1450,37 +2027,71 @@ void UFlowGraphNode::AddSubNode(UFlowGraphNode* SubNode, class UEdGraph* ParentG
 	SubNode->NodePosY = 0;
 
 	SubNodes.Add(SubNode);
+	if (SubNode->NodeInstance)
+	{
+		SubNode->NodeInstance->OnAddOnRequestedParentReconstruction.BindUObject(this, &UFlowGraphNode::OnExternalChange);
+	}
 	OnSubNodeAdded(SubNode);
 
 	ParentGraph->NotifyGraphChanged();
 	GetFlowGraph()->UpdateAsset();
 
-	// NOTE - We do not need to RebuildRuntimeAddOnsFromEditorSubNodes here, because UpdateAsset() will do it
-}
+	// Ensure pin rebuild bubbles to the owning FlowNode (important for AddOn-inside-AddOn).
+	// Avoid doing extra work while pasting/locked updates; UnlockUpdates will reconcile and rebuild.
+	if (const UFlowGraph* FlowGraph = GetFlowGraph())
+	{
+		if (!FlowGraph->IsLocked())
+		{
+			RequestReconstructOnRootFlowNode();
+		}
+	}
 
-void UFlowGraphNode::OnSubNodeAdded(UFlowGraphNode* SubNode)
-{
-	// Empty in base class
+	// NOTE - We do not need to RebuildRuntimeAddOnsFromEditorSubNodes here, because UpdateAsset() will do it
 }
 
 void UFlowGraphNode::RemoveSubNode(UFlowGraphNode* SubNode)
 {
 	Modify();
+
+	if (SubNode && SubNode->NodeInstance)
+	{
+		SubNode->NodeInstance->OnAddOnRequestedParentReconstruction.Unbind();
+	}
+
 	SubNodes.RemoveSingle(SubNode);
 
 	RebuildRuntimeAddOnsFromEditorSubNodes();
+
+	// Critical for nested AddOn trees: removing an AddOn can change the root FlowNode's auto/context pins.
+	RequestReconstructOnRootFlowNode();
 
 	OnSubNodeRemoved(SubNode);
 }
 
 void UFlowGraphNode::RemoveAllSubNodes()
 {
+	for (UFlowGraphNode* SubNode : SubNodes)
+	{
+		if (SubNode && SubNode->NodeInstance)
+		{
+			SubNode->NodeInstance->OnAddOnRequestedParentReconstruction.Unbind();
+		}
+	}
+
 	SubNodes.Reset();
 
 	RebuildRuntimeAddOnsFromEditorSubNodes();
+
+	// Critical for nested AddOn trees: structural changes can change the root FlowNode's auto/context pins.
+	RequestReconstructOnRootFlowNode();
 }
 
 void UFlowGraphNode::OnSubNodeRemoved(UFlowGraphNode* SubNode)
+{
+	// Empty in base class
+}
+
+void UFlowGraphNode::OnSubNodeAdded(UFlowGraphNode* SubNode)
 {
 	// Empty in base class
 }
@@ -1503,31 +2114,36 @@ void UFlowGraphNode::InsertSubNodeAt(UFlowGraphNode* SubNode, const int32 DropIn
 	}
 
 	RebuildRuntimeAddOnsFromEditorSubNodes();
+
+	// Reparent/reorder can change the owning FlowNode's auto/context pins (esp. cross-parent drag/drop).
+	RequestReconstructOnRootFlowNode();
 }
 
-void UFlowGraphNode::DestroyNode()
+void UFlowGraphNode::MoveSubNodesFrom(UFlowGraphNode& OtherNode)
 {
-	bIsDestroyingNode = true;
-
-	if (ParentNode)
+	for (UFlowGraphNode* SubNode : OtherNode.SubNodes)
 	{
-		ParentNode->RemoveSubNode(this);
-
-		ParentNode->RebuildRuntimeAddOnsFromEditorSubNodes();
-	}
-	else
-	{
-		RebuildRuntimeAddOnsFromEditorSubNodes();
+		if (IsValid(SubNode))
+		{
+			SubNode->SetParentNodeForSubNode(this);
+			SubNodes.Add(SubNode);
+		}
 	}
 
-	UEdGraphNode::DestroyNode();
-
-	bIsDestroyingNode = false;
+	OtherNode.SubNodes.Reset();
 }
 
-bool UFlowGraphNode::UsesBlueprint() const
+bool UFlowGraphNode::IsSubNode() const
 {
-	return NodeInstance && NodeInstance->GetClass()->HasAnyClassFlags(CLASS_CompiledFromBlueprint);
+	return bIsSubNode || (ParentNode != nullptr);
+}
+
+void UFlowGraphNode::InitializeInstance()
+{
+	check(NodeInstance);
+
+	// link editor and runtime nodes together
+	NodeInstance->SetGraphNode(this);
 }
 
 bool UFlowGraphNode::RefreshNodeClass()
@@ -1559,364 +2175,34 @@ void UFlowGraphNode::UpdateNodeClassData()
 	}
 }
 
-bool UFlowGraphNode::HasErrors() const
+bool UFlowGraphNode::UsesBlueprint() const
 {
-	return ErrorMessage.Len() > 0 || !IsValid(NodeInstance);
+	return NodeInstance && NodeInstance->GetClass()->HasAnyClassFlags(CLASS_CompiledFromBlueprint);
 }
 
-void UFlowGraphNode::ValidateGraphNode(FFlowMessageLog& MessageLog) const
+void UFlowGraphNode::ResetNodeOwner()
 {
-	// Verify that all input data pin connections are legal
-
-	if (!NodeInstance)
+	if (NodeInstance)
 	{
-		// Missing the node instance!
-		MessageLog.Error<UFlowNode>(TEXT("FlowGraphNode is missing its UFlowNode instance!"), nullptr);
-		return;
-	}
+		const UEdGraph* Graph = GetGraph();
+		UObject* GraphOwner = Graph ? Graph->GetOuter() : nullptr;
 
-	const UFlowGraphSchema* Schema = CastChecked<UFlowGraphSchema>(GetSchema());
-	for (const UEdGraphPin* EdGraphPin : InputPins)
-	{
-		if (!FFlowPin::IsDataPinCategory(EdGraphPin->PinType.PinCategory))
+		NodeInstance->Rename(nullptr, GraphOwner, REN_DontCreateRedirectors | REN_DoNotDirty);
+		NodeInstance->ClearFlags(RF_Transient);
+
+		for (const TObjectPtr<UFlowGraphNode>& SubNode : SubNodes)
 		{
-			continue;
-		}
-
-		if (!EdGraphPin->HasAnyConnections())
-		{
-			continue;
-		}
-
-		for (UEdGraphPin* const ConnectedPin : EdGraphPin->LinkedTo)
-		{
-			const FPinConnectionResponse Response = Schema->CanCreateConnection(ConnectedPin, EdGraphPin);
-
-			if (!Response.CanSafeConnect())
-			{
-				MessageLog.Error<UFlowNodeBase>(*FString::Printf(TEXT("Pin %s has invalid connection: %s"), *EdGraphPin->GetName(), *Response.Message.ToString()), NodeInstance);
-			}
+			SubNode->ResetNodeOwner();
 		}
 	}
 }
 
-bool UFlowGraphNode::CanReconstructNode() const
+void UFlowGraphNode::LogError(const FString& MessageToLog, const UFlowNodeBase* FlowNodeBase) const
 {
-	// Global states that should prevent ReconstructNode from running
-	if (GIsTransacting || bIsReconstructingNode || bIsDestroyingNode)
+	if (const UFlowAsset* FlowAsset = GetFlowAsset())
 	{
-		return false;
+		FlowAsset->LogError(MessageToLog, FlowNodeBase);
 	}
-
-	// This should never happen
-	if (!ensureMsgf(IsValid(NodeInstance), TEXT("FlowGraphNode has no NodeInstance, graph may be corrupt! Flow Asset: %s"), *GetFlowAsset()->GetName()))
-	{
-		return false;
-	}
-
-	// This should never happen
-	if (!ensureMsgf(IsValid(GetGraph()), TEXT("FlowGraphNode has no owner graph, graph may be corrupt! Flow Node Instance: %s"), *NodeInstance->GetName()))
-	{
-		return false;
-	}
-
-	// Don't do anything if the Flow Graph is preventing it
-	if (const UFlowGraph* FlowGraph = GetFlowGraph())
-	{
-		if (FlowGraph->IsSavingGraph())
-		{
-			return false;
-		}
-
-		if (FlowGraph->IsLocked())
-		{
-			return false;
-		}
-	}
-
-	return true;
-}
-
-void CleanInvalidPins(TArray<FFlowPin>& Array)
-{
-	for (int i = Array.Num() - 1; i >= 0; --i)
-	{
-		if (!Array[i].IsValid())
-		{
-			Array.RemoveAtSwap(i, EAllowShrinking::No);
-		}
-	}
-}
-
-void CleanInvalidPins(TArray<UEdGraphPin*>& Array)
-{
-	for (int i = Array.Num() - 1; i >= 0; --i)
-	{
-		if (Array[i]->bOrphanedPin)
-		{
-			Array.RemoveAtSwap(i, EAllowShrinking::No);
-		}
-	}
-}
-
-bool CheckPinsMatch(const TArray<FFlowPin>& LeftPins, const TArray<FFlowPin>& RightPins)
-{
-	if (LeftPins.Num() != RightPins.Num())
-	{
-		return false;
-	}
-
-	for (const FFlowPin& Left : LeftPins)
-	{
-		auto PinsAreEqualPredicate = [&Left](const FFlowPin& Right)
-		{
-			const bool bNameMatch = Left.PinName == Right.PinName;
-			const bool bFriendlyNameMatch = Left.PinFriendlyName.EqualTo(Right.PinFriendlyName);
-			const bool bTypeMatch = Left.GetPinType() == Right.GetPinType();
-			return bNameMatch && bFriendlyNameMatch && bTypeMatch;
-		};
-
-		// For each required pin, make sure the existing pins array contains a pin that matches by name and type 
-		if (!RightPins.ContainsByPredicate(PinsAreEqualPredicate))
-		{
-			// Something didn't match!
-			return false;
-		}
-	}
-
-	return true;
-}
-
-bool CheckPinsMatch(const TArray<UEdGraphPin*>& GraphPins, const TArray<FFlowPin>& NodePins)
-{
-	// Compare valid pin counts
-	if (GraphPins.Num() != NodePins.Num())
-	{
-		return false;
-	}
-
-	// Compare valid pin names
-	for (const FFlowPin& FlowNodePin : NodePins)
-	{
-		if (!GraphPins.ContainsByPredicate([&FlowNodePin](const UEdGraphPin* GraphNodePin)
-		{
-			return GraphNodePin->PinName == FlowNodePin.PinName && GraphNodePin->PinFriendlyName.EqualTo(FlowNodePin.PinFriendlyName);
-		}))
-		{
-			// Could not match the pin from the flow node with any of the EdPins array.
-			// we have a mismatch between the ed graph pins and the flow node, something changed. 
-			return false;
-		}
-	}
-
-	return true;
-}
-
-bool UFlowGraphNode::TryUpdateNodePins() const
-{
-	UFlowNode* FlowNodeInstance = Cast<UFlowNode>(NodeInstance);
-	if (!IsValid(FlowNodeInstance))
-	{
-		// default to having changed because we don't have a way to confirm that the pins have remained intact. 
-		return true;
-	}
-
-	bool bIsLoad = false;
-	if (const UFlowGraph* FlowGraph = GetFlowGraph())
-	{
-		bIsLoad = FlowGraph->IsLoadingGraph();
-	}
-
-	// Confirm that we should be refreshing context pins
-	const bool bIsAllowedToRefreshPins = !bIsLoad || NodeInstance->CanRefreshContextPinsOnLoad();
-	const bool bShouldConsiderRefreshingContextPins = bIsAllowedToRefreshPins && (SupportsContextPins());
-	const bool bShouldRefreshContextPins = bShouldConsiderRefreshingContextPins || bNeedsFullReconstruction;
-
-	if (!bShouldRefreshContextPins)
-	{
-		return false;
-	}
-
-	// ------------
-	// Get all pins of the FlowNode itself 
-	const UFlowNode* FlowNodeCDO = FlowNodeInstance->GetClass()->GetDefaultObject<UFlowNode>();
-	check(IsValid(FlowNodeCDO));
-
-	// We grab basic built-in input/output pins from the CDO
-	// We grab extra required pins from the actual node as generated context pins (this includes both data pins and other context exec pins) 
-	TArray<FFlowPin> RequiredNodeInputPins = FlowNodeCDO->GetInputPins();
-	RequiredNodeInputPins.Append(FlowNodeInstance->GetContextInputs());
-	CleanInvalidPins(RequiredNodeInputPins);
-
-	TArray<FFlowPin> RequiredNodeOutputPins = FlowNodeCDO->GetOutputPins();
-	RequiredNodeOutputPins.Append(FlowNodeInstance->GetContextOutputs());
-	CleanInvalidPins(RequiredNodeOutputPins);
-
-	// ------------
-	// Get all existing pins of the flow node instance
-	TArray<FFlowPin> ExistingNodeInputPins = FlowNodeInstance->GetInputPins();
-	CleanInvalidPins(ExistingNodeInputPins);
-
-	TArray<FFlowPin> ExistingNodeOutputPins = FlowNodeInstance->GetOutputPins();
-	CleanInvalidPins(ExistingNodeOutputPins);
-
-	// ------------
-	// If required pins don't match existing pins, brute force replace them
-
-	bool bPinsChanged = false;
-
-	if (!CheckPinsMatch(RequiredNodeInputPins, ExistingNodeInputPins))
-	{
-		FlowNodeInstance->Modify();
-
-		FlowNodeInstance->InputPins.Empty(RequiredNodeInputPins.Num());
-		FlowNodeInstance->AddInputPins(RequiredNodeInputPins); // We could just copy it, but this function could do more things one day
-
-		bPinsChanged = true;
-	}
-
-	if (!CheckPinsMatch(RequiredNodeOutputPins, ExistingNodeOutputPins))
-	{
-		FlowNodeInstance->Modify();
-
-		FlowNodeInstance->OutputPins.Empty(RequiredNodeOutputPins.Num());
-		FlowNodeInstance->AddOutputPins(RequiredNodeOutputPins); // We could just copy it, but this function could do more things one day
-
-		bPinsChanged = true;
-	}
-
-	return bPinsChanged;
-}
-
-bool UFlowGraphNode::TryUpdateAutoDataPins() const
-{
-	// Attempt to update the manged / auto-generated pins
-	UFlowAsset* FlowAsset = NodeInstance->GetFlowAsset();
-	UFlowNode* FlowNodeInstance = Cast<UFlowNode>(NodeInstance);
-	if (FlowAsset && FlowNodeInstance)
-	{
-		if (FlowAsset->TryUpdateManagedFlowPinsForNode(*FlowNodeInstance))
-		{
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool UFlowGraphNode::CheckGraphPinsMatchNodePins() const
-{
-	const UFlowNode* FlowNodeInstance = Cast<UFlowNode>(NodeInstance);
-	if (!IsValid(FlowNodeInstance))
-	{
-		return false;
-	}
-
-	// Get the existing node pins - invalid pins need to be stripped from the check
-	TArray<FFlowPin> ExistingNodePins = FlowNodeInstance->GetInputPins();
-	ExistingNodePins.Append(FlowNodeInstance->GetOutputPins());
-	CleanInvalidPins(ExistingNodePins);
-
-	// Get the current FlowGraphNode pins list - orphaned pins need to be stripped from the check
-	TArray<UEdGraphPin*> AllGraphNodePins = Pins;
-	CleanInvalidPins(AllGraphNodePins);
-
-	return CheckPinsMatch(AllGraphNodePins, ExistingNodePins);
-}
-
-bool UFlowGraphNode::IsAncestorNode(const UFlowGraphNode& OtherNode) const
-{
-	const UFlowGraphNode* CurParentNode = ParentNode;
-	while (CurParentNode)
-	{
-		if (CurParentNode == &OtherNode)
-		{
-			return true;
-		}
-
-		CurParentNode = CurParentNode->ParentNode;
-	}
-
-	return false;
-}
-
-void UFlowGraphNode::RebuildPinArraysOnLoad()
-{
-	for (UEdGraphPin* Pin : Pins)
-	{
-		switch (Pin->Direction)
-		{
-			case EGPD_Input:
-				InputPins.Add(Pin);
-				break;
-			case EGPD_Output:
-				OutputPins.Add(Pin);
-				break;
-			default:
-				UE_LOG(LogFlow, Error, TEXT("Encountered Pin with invalid direction!"));
-		}
-	}
-}
-
-bool UFlowGraphNode::CanAcceptSubNodeAsChild(const UFlowGraphNode& OtherSubNode, const TSet<const UEdGraphNode*>& AllRootSubNodesToPaste, FString* OutReasonString) const
-{
-	const UFlowNodeBase* OtherFlowNodeSubNode = OtherSubNode.NodeInstance;
-
-	if (!OtherFlowNodeSubNode)
-	{
-		if (OutReasonString)
-		{
-			*OutReasonString = TEXT("Editor node is missing a runtime AddOn instance");
-		}
-
-		return false;
-	}
-
-	if (IsAncestorNode(OtherSubNode))
-	{
-		if (OutReasonString)
-		{
-			*OutReasonString = TEXT("Cannot be a AddOn of one of our own AddOns");
-		}
-
-		return false;
-	}
-
-	check(OtherFlowNodeSubNode);
-	const UFlowNodeAddOn* AddOnToConsider = Cast<UFlowNodeAddOn>(OtherFlowNodeSubNode);
-
-	// Build the array of other root AddOns that will also be added as children as an atomic operation (eg, multi-paste)
-	TArray<UFlowNodeAddOn*> OtherAddOnsToPaste;
-
-	for (TSet<const UEdGraphNode*>::TConstIterator It(AllRootSubNodesToPaste); It; ++It)
-	{
-		const UFlowGraphNode* NodeToPaste = Cast<UFlowGraphNode>(*It);
-		UFlowNodeAddOn* AddOnToPaste = Cast<UFlowNodeAddOn>(NodeToPaste->NodeInstance);
-
-		if (IsValid(AddOnToPaste) && AddOnToPaste != AddOnToConsider)
-		{
-			OtherAddOnsToPaste.Add(AddOnToPaste);
-		}
-	}
-
-	const UFlowNodeBase* ThisFlowNodeBase = NodeInstance;
-	const EFlowAddOnAcceptResult AcceptResult = ThisFlowNodeBase->CheckAcceptFlowNodeAddOnChild(AddOnToConsider, OtherAddOnsToPaste);
-
-	// Undetermined and Reject both count as Rejection, only TentativeAccept is an 'accept' result
-
-	if (AcceptResult == EFlowAddOnAcceptResult::TentativeAccept)
-	{
-		FLOW_ASSERT_ENUM_MAX(EFlowAddOnAcceptResult, 3);
-
-		return true;
-	}
-
-	if (OutReasonString)
-	{
-		*OutReasonString = FString::Printf(TEXT("%s cannot accept AddOn type %s"), *ThisFlowNodeBase->GetClass()->GetName(), *OtherFlowNodeSubNode->GetClass()->GetName());
-	}
-
-	return false;
 }
 
 #undef LOCTEXT_NAMESPACE

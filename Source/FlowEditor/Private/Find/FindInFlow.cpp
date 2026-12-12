@@ -1,15 +1,18 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Find/FindInFlow.h"
+
 #include "Asset/FlowAssetEditor.h"
-#include "Graph/FlowGraphEditor.h"
+#include "Find/SFindInFlowFilterPopup.h"
+#include "Graph/FlowGraphEditorSettings.h"
 #include "Graph/FlowGraphUtils.h"
 #include "Graph/Nodes/FlowGraphNode.h"
-
 #include "FlowAsset.h"
+#include "FlowEditorModule.h"
 #include "Nodes/FlowNode.h"
+#include "Nodes/FlowNodeBase.h"
 #include "Nodes/Graph/FlowNode_SubGraph.h"
 
+#include "AssetRegistry/ARFilter.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "Framework/Application/SlateApplication.h"
@@ -22,7 +25,10 @@
 #include "Layout/WidgetPath.h"
 #include "Math/Color.h"
 #include "Misc/Attribute.h"
+#include "Misc/EnumRange.h"
+#include "Misc/ScopedSlowTask.h"
 #include "SlotBase.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Styling/AppStyle.h"
 #include "Styling/SlateColor.h"
 #include "Templates/Casts.h"
@@ -30,8 +36,12 @@
 #include "UObject/Class.h"
 #include "UObject/ObjectPtr.h"
 #include "Widgets/Images/SImage.h"
-#include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboBox.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SSearchBox.h"
+#include "Widgets/Input/SSegmentedControl.h"
+#include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SBoxPanel.h"
@@ -39,26 +49,77 @@
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Views/STableRow.h"
 
-class ITableRow;
-class SWidget;
-struct FSlateBrush;
-
 #define LOCTEXT_NAMESPACE "FindInFlow"
 
 //////////////////////////////////////////////////////////////////////////
 // FFindInFlowResult
 
-FFindInFlowResult::FFindInFlowResult(const FString& InValue) 
-	: Value(InValue), GraphNode(nullptr)
+FFindInFlowResult::FFindInFlowResult(const FString& InValue, UFlowAsset* InOwningFlowAsset)
+	: Value(InValue)
+	, OwningFlowAsset(InOwningFlowAsset)
 {
 }
 
-FFindInFlowResult::FFindInFlowResult(const FString& InValue, TSharedPtr<FFindInFlowResult>& InParent, UEdGraphNode* InNode, bool bInIsSubGraphNode)
-	: Value(InValue), GraphNode(InNode), Parent(InParent), bIsSubGraphNode(bInIsSubGraphNode)
+FFindInFlowResult::FFindInFlowResult(const FString& InValue, const TSharedPtr<FFindInFlowResult>& InParent, UEdGraphNode* InNode, const bool bInIsSubGraphNode, UFlowAsset* InOwningFlowAsset)
+	: Value(InValue)
+	, GraphNode(InNode)
+	, OwningFlowAsset(InOwningFlowAsset)
+	, Parent(InParent)
+	, bIsSubGraphNode(bInIsSubGraphNode)
 {
 }
 
-TSharedRef<SWidget> FFindInFlowResult::CreateIcon() const
+FReply FFindInFlowResult::OnClick(TWeakPtr<class FFlowAssetEditor> FlowAssetEditorPtr) const
+{
+	if (const UEdGraphNode* GraphNodePtr = GraphNode.Get())
+	{
+		if (const UEdGraph* Graph = GraphNodePtr->GetGraph())
+		{
+			if (UFlowAsset* Asset = Cast<UFlowAsset>(Graph->GetOuter()))
+			{
+				GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Asset);
+				if (const TSharedPtr<FFlowAssetEditor> Editor = FFlowGraphUtils::GetFlowAssetEditor(Graph))
+				{
+					Editor->JumpToNode(GraphNodePtr);
+				}
+			}
+		}
+	}
+	else if (UFlowAsset* OwningFlowAssetPtr = OwningFlowAsset.Get())
+	{
+		GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(OwningFlowAssetPtr);
+	}
+	return FReply::Handled();
+}
+
+FReply FFindInFlowResult::OnDoubleClick() const
+{
+	const TSharedPtr<FFindInFlowResult> ParentPtr = Parent.Pin();
+	if (bIsSubGraphNode && ParentPtr)
+	{
+		if (const UFlowGraphNode* ParentNode = Cast<UFlowGraphNode>(ParentPtr->GraphNode.Get()))
+		{
+			if (UFlowNode_SubGraph* SubGraph = Cast<UFlowNode_SubGraph>(ParentNode->GetFlowNodeBase()))
+			{
+				if (UObject* Target = SubGraph->GetAssetToEdit())
+				{
+					GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Target);
+					if (const UEdGraphNode* GraphNodePtr = GraphNode.Get())
+					{
+						if (const TSharedPtr<FFlowAssetEditor> Editor = FFlowGraphUtils::GetFlowAssetEditor(GraphNodePtr->GetGraph()))
+						{
+							Editor->JumpToNode(GraphNodePtr);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return FReply::Handled();
+}
+
+TSharedRef<SWidget> FFindInFlowResult::CreateIcon()
 {
 	const FSlateColor IconColor = FSlateColor::UseForeground();
 	const FSlateBrush* Brush = FAppStyle::GetBrush(TEXT("GraphEditor.FIB_Event"));
@@ -66,53 +127,6 @@ TSharedRef<SWidget> FFindInFlowResult::CreateIcon() const
 	return SNew(SImage)
 		.Image(Brush)
 		.ColorAndOpacity(IconColor);
-}
-
-FReply FFindInFlowResult::OnClick(TWeakPtr<class FFlowAssetEditor> FlowAssetEditorPtr, TSharedPtr<FFindInFlowResult> Root)
-{
-	if (FlowAssetEditorPtr.IsValid() && GraphNode.IsValid())
-	{
-		if (Parent.IsValid() && !bIsSubGraphNode)
-		{
-			FlowAssetEditorPtr.Pin()->JumpToNode(GraphNode.Get());
-		}
-		else
-		{
-			FlowAssetEditorPtr.Pin()->JumpToNode(Parent.Pin()->GraphNode.Get());
-		}
-	}
-
-	return FReply::Handled();
-}
-
-FReply FFindInFlowResult::OnDoubleClick(TSharedPtr<FFindInFlowResult> Root) const
-{
-	if (!Parent.IsValid() || !bIsSubGraphNode)
-	{
-		return FReply::Handled();
-	}
-	const UFlowGraphNode* ParentGraphNode = Cast<UFlowGraphNode>(Parent.Pin()->GraphNode);
-	if (!ParentGraphNode || !ParentGraphNode->GetFlowNodeBase())
-	{
-		return FReply::Handled();
-	}
-
-	if (UFlowNode* FlowNode = Cast<UFlowNode>(ParentGraphNode->GetFlowNodeBase()))
-	{
-		if (UObject* AssetToEdit = FlowNode->GetAssetToEdit())
-		{
-			UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
-			if (AssetEditorSubsystem->OpenEditorForAsset(AssetToEdit))
-			{
-				if (const TSharedPtr<FFlowAssetEditor> FlowAssetEditor = FFlowGraphUtils::GetFlowAssetEditor(GraphNode->GetGraph()))
-				{
-					FlowAssetEditor->JumpToNode(GraphNode.Get());
-				}
-			}
-		}
-	}
-	
-	return FReply::Handled();
 }
 
 FString FFindInFlowResult::GetDescriptionText() const
@@ -127,307 +141,292 @@ FString FFindInFlowResult::GetDescriptionText() const
 
 FString FFindInFlowResult::GetCommentText() const
 {
-	if (GraphNode.IsValid())
-	{
-		return GraphNode->NodeComment;
-	}
-
-	return FString();
+	const UEdGraphNode* GraphNodePtr = GraphNode.Get();
+	return GraphNodePtr ? GraphNodePtr->NodeComment : FString();
 }
 
 FString FFindInFlowResult::GetNodeTypeText() const
 {
-	if (GraphNode.IsValid())
+	const UEdGraphNode* GraphNodePtr = GraphNode.Get();
+	if (!GraphNodePtr)
 	{
-		FString NodeClassName;
-		const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(GraphNode.Get());
-		if (FlowGraphNode && FlowGraphNode->GetFlowNodeBase())
+		return FString();
+	}
+
+	if (const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(GraphNodePtr))
+	{
+		if (const UFlowNodeBase* Base = FlowGraphNode->GetFlowNodeBase())
 		{
-			NodeClassName = FlowGraphNode->GetFlowNodeBase()->GetClass()->GetName();
-		}
-		else
-		{
-			NodeClassName = GraphNode->GetClass()->GetName();
-		}
-		const int32 Pos = NodeClassName.Find("_");
-		if (Pos == INDEX_NONE)
-		{
-			return NodeClassName;
-		}
-		else
-		{
-			return NodeClassName.RightChop(Pos + 1);
+			return Base->GetClass()->GetDisplayNameText().ToString();
 		}
 	}
 
-	return FString();
+	return GraphNodePtr->GetClass()->GetDisplayNameText().ToString();
 }
 
 FText FFindInFlowResult::GetToolTipText() const
 {
-	FString ToolTipStr = TEXT("Click to focus on nodes.");
-	if (bIsSubGraphNode)
+	FString Tip = GetNodeTypeText() + TEXT("\n") + GetDescriptionText();
+
+	const FString CommentText = GetCommentText();
+	if (!CommentText.IsEmpty())
 	{
-		ToolTipStr += TEXT("\nDouble click to focus on subgraph nodes");
+		Tip += TEXT("\n") + CommentText;
 	}
-	return FText::FromString(ToolTipStr);
+
+	if (!MatchedPropertySnippet.IsEmpty())
+	{
+		Tip += TEXT("\n\nMatched: ") + MatchedPropertySnippet;
+	}
+
+	return FText::FromString(Tip);
+}
+
+FText FFindInFlowResult::GetMatchedSnippet() const
+{
+	return FText::FromString(MatchedPropertySnippet);
+}
+
+FText FFindInFlowResult::GetMatchedCategoriesText() const
+{
+	if (MatchedFlags == EFlowSearchFlags::None)
+	{
+		return FText::GetEmpty();
+	}
+
+	TArray<FText> DisplayNames;
+
+	for (const EFlowSearchFlags Flag : MakeFlagsRange(EFlowSearchFlags::All))
+	{
+		if (EnumHasAnyFlags(MatchedFlags, Flag))
+		{
+			FText DisplayName = UEnum::GetDisplayValueAsText(Flag);
+			if (!DisplayName.IsEmpty())
+			{
+				DisplayNames.Add(DisplayName);
+			}
+		}
+	}
+
+	if (DisplayNames.Num() == 0)
+	{
+		return FText::GetEmpty();
+	}
+
+	return FText::Join(FText::FromString(TEXT(", ")), DisplayNames);
 }
 
 //////////////////////////////////////////////////////////////////////////
 // SFindInFlow
 
-void SFindInFlow::Construct( const FArguments& InArgs, TSharedPtr<FFlowAssetEditor> InFlowAssetEditor)
+void SFindInFlow::Construct(const FArguments& InArgs, const TSharedPtr<class FFlowAssetEditor>& InFlowAssetEditor)
 {
 	FlowAssetEditorPtr = InFlowAssetEditor;
+	SearchResults.Setup();
 
-	this->ChildSlot
+	// Load INI settings
+	const UFlowGraphEditorSettings* Settings = GetDefault<UFlowGraphEditorSettings>();
+	if (ensure(Settings))
+	{
+		MaxSearchDepth = Settings->DefaultMaxSearchDepth;
+		SearchFlags = EFlowSearchFlags::All & ~static_cast<EFlowSearchFlags>(Settings->DisabledSearchFlags);
+		PinDirection = Settings->DefaultSearchPinDirection;
+		PinConnection = Settings->DefaultSearchPinConnection;
+	}
+
+	// Populate scope options
+	FLOW_ASSERT_ENUM_MAX(EFlowSearchScope, 3);
+	for (const EFlowSearchScope Scope : TEnumRange<EFlowSearchScope>())
+	{
+		if (FlowEnum::IsValidEnumValue(Scope))
+		{
+			ScopeOptionList.Add(MakeShareable(new EFlowSearchScope(Scope)));
+		}
+	}
+	SelectedScopeOption = ScopeOptionList[0];
+
+	SAssignNew(SearchTextField, SSearchBox)
+		.OnTextCommitted(this, &SFindInFlow::OnSearchTextCommitted);
+
+	SAssignNew(SearchButton, SButton)
+		.Text(LOCTEXT("SearchButton", "Search"))
+		.OnClicked(this, &SFindInFlow::OnSearchButtonClicked);
+
+	SAssignNew(MaxDepthSpinBox, SSpinBox<int32>)
+		.MinValue(0)
+		.MaxValue(10)
+		.Value(MaxSearchDepth)
+		.OnValueChanged(this, &SFindInFlow::OnMaxDepthChanged)
+		.ToolTipText(LOCTEXT("MaxDepthTooltip", "Maximum recursion depth when searching inside objects"));
+
+	SAssignNew(TreeView, STreeViewType)
+		.TreeItemsSource(&SearchResults.ItemsFound)
+		.OnGenerateRow(this, &SFindInFlow::OnGenerateRow)
+		.OnGetChildren_Static(&SFindInFlow::OnGetChildren)
+		.OnSelectionChanged(this, &SFindInFlow::OnTreeSelectionChanged)
+		.OnMouseButtonDoubleClick_Static(&SFindInFlow::OnTreeSelectionDoubleClicked);
+
+	ChildSlot
 		[
 			SNew(SVerticalBox)
-			+SVerticalBox::Slot()
-			.AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+SHorizontalBox::Slot()
-				.FillWidth(1)
+				+ SVerticalBox::Slot()
+				.AutoHeight()
 				[
-					SAssignNew(SearchTextField, SSearchBox)
-					.HintText(LOCTEXT("FlowEditorSearchHint", "Enter text to find nodes..."))
-					.OnTextChanged(this, &SFindInFlow::OnSearchTextChanged)
-					.OnTextCommitted(this, &SFindInFlow::OnSearchTextCommitted)
+					SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot()
+						.FillWidth(1.0f)
+						.VAlign(VAlign_Center)
+						[
+							SearchTextField.ToSharedRef()
+						]
+						+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SearchButton.ToSharedRef()
+						]
+						+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SNew(STextBlock)
+								.Text(LOCTEXT("FiltersLabel", "Filters:"))
+						]
+						+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SNew(SButton)
+								.ButtonStyle(FAppStyle::Get(), "HoverHintOnly")
+								.ToolTipText(LOCTEXT("EditFiltersTooltip", "Edit search filters"))
+								.OnClicked_Lambda([this]()
+									{
+										const TSharedRef<SFindInFlowFilterPopup> FilterPopup = SNew(SFindInFlowFilterPopup)
+											.OnApply(FFindInFlowApplyDelegate::CreateLambda([this](const EFlowSearchFlags NewSearchFlags)
+												{
+													SearchFlags = NewSearchFlags;
+													if (UFlowGraphEditorSettings* GraphEditorSettings = GetMutableDefault<UFlowGraphEditorSettings>())
+													{
+														GraphEditorSettings->DisabledSearchFlags = static_cast<uint32>(EFlowSearchFlags::All & ~NewSearchFlags);
+														GraphEditorSettings->SaveConfig();
+													}
+													InitiateSearch();
+												}))
+											.InitialFlags(SearchFlags);
+
+										FSlateApplication::Get().PushMenu(
+											AsShared(),
+											FWidgetPath(),
+											FilterPopup,
+											FSlateApplication::Get().GetCursorPos(),
+											FPopupTransitionEffect::ContextMenu);
+
+										return FReply::Handled();
+									})
+								[
+									SNew(STextBlock)
+										.Text_Lambda([this]()
+											{
+												const int32 ActiveCount = FMath::CountBits(static_cast<uint32>(SearchFlags));
+												return FText::Format(LOCTEXT("ActiveFilters", "{0} Active"), FText::AsNumber(ActiveCount));
+											})
+								]
+						]
+					+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SNew(SComboButton)
+								.IsEnabled(this, &SFindInFlow::ArePinFiltersEnabled)
+								.ToolTipText(this, &SFindInFlow::GetPinFilterToolTip)
+								.OnGetMenuContent(this, &SFindInFlow::MakePinFilterMenu)
+								.ButtonContent()
+								[
+									SNew(STextBlock)
+										.Text(this, &SFindInFlow::GetPinFilterSummaryText)
+								]
+						]
+					+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SNew(SComboBox<TSharedPtr<EFlowSearchScope>>)
+								.OptionsSource(&ScopeOptionList)
+								.OnGenerateWidget_Static(&SFindInFlow::GenerateScopeWidget)
+								.OnSelectionChanged(this, &SFindInFlow::OnScopeChanged)
+								[
+									SNew(STextBlock).Text(this, &SFindInFlow::GetCurrentScopeText)
+								]
+						]
+					+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(4, 0)
+						[
+							SNew(STextBlock)
+								.Text(LOCTEXT("MaxDepthLabel", "Max Depth:"))
+						]
+						+ SHorizontalBox::Slot()
+						.AutoWidth()
+						[
+							MaxDepthSpinBox.ToSharedRef()
+						]
 				]
-				+SHorizontalBox::Slot()
-				.Padding(10,0,5,0)
-				.AutoWidth()
-				.VAlign(VAlign_Center)
+			+ SVerticalBox::Slot()
+				.FillHeight(1.0f)
 				[
-					SNew(STextBlock)
-					.Text(LOCTEXT("FlowEditorSubGraphSearchText", "Find In SubGraph "))
+					SNew(SBorder)
+						.BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
+						[
+							TreeView.ToSharedRef()
+						]
 				]
-				+SHorizontalBox::Slot()
-				.AutoWidth()
-				[
-					SNew(SCheckBox)
-					.OnCheckStateChanged(this, &SFindInFlow::OnFindInSubGraphStateChanged)
-					.ToolTipText(LOCTEXT("FlowEditorSubGraphSearchHint", "Checkin means search also in sub graph."))
-				]
-			]
-			+SVerticalBox::Slot()
-			.FillHeight(1.0f)
-			.Padding(0.f, 4.f, 0.f, 0.f)
-			[
-				SNew(SBorder)
-				.BorderImage(FAppStyle::GetBrush("Menu.Background"))
-				[
-					SAssignNew(TreeView, STreeViewType)
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 5
-					.ItemHeight(24)
-#endif
-					.TreeItemsSource(&ItemsFound)
-					.OnGenerateRow(this, &SFindInFlow::OnGenerateRow)
-					.OnGetChildren(this, &SFindInFlow::OnGetChildren)
-					.OnSelectionChanged(this, &SFindInFlow::OnTreeSelectionChanged)
-					.OnMouseButtonDoubleClick(this, &SFindInFlow::OnTreeSelectionDoubleClicked)
-					.SelectionMode(ESelectionMode::Multi)
-				]
-			]
 		];
 }
 
 void SFindInFlow::FocusForUse() const
 {
-	// NOTE: Careful, GeneratePathToWidget can be reentrant in that it can call visibility delegates and such
-	FWidgetPath FilterTextBoxWidgetPath;
-	FSlateApplication::Get().GeneratePathToWidgetUnchecked(SearchTextField.ToSharedRef(), FilterTextBoxWidgetPath);
-
-	// Set keyboard focus directly
-	FSlateApplication::Get().SetKeyboardFocus(FilterTextBoxWidgetPath, EFocusCause::SetDirectly);
+	if (SearchTextField.IsValid())
+	{
+		FSlateApplication::Get().SetKeyboardFocus(SearchTextField.ToSharedRef());
+		SearchTextField->SelectAllText();
+	}
 }
 
 void SFindInFlow::OnSearchTextChanged(const FText& Text)
 {
 	SearchValue = Text.ToString();
-	
+}
+
+void SFindInFlow::OnSearchTextCommitted(const FText& Text, ETextCommit::Type)
+{
+	SearchValue = Text.ToString();
+
 	InitiateSearch();
 }
 
-void SFindInFlow::OnSearchTextCommitted(const FText& Text, ETextCommit::Type CommitType)
+FReply SFindInFlow::OnSearchButtonClicked()
 {
-	OnSearchTextChanged(Text);
+	InitiateSearch();
+
+	return FReply::Handled();
 }
 
-void SFindInFlow::InitiateSearch()
+void SFindInFlow::OnGetChildren(FSearchResult InItem, TArray<FSearchResult>& OutChildren)
 {
-	TArray<FString> Tokens;
-	SearchValue.ParseIntoArray(Tokens, TEXT(" "), true);
-
-	for (auto It(ItemsFound.CreateIterator()); It; ++It)
-	{
-		TreeView->SetItemExpansion(*It, false);
-	}
-	ItemsFound.Empty();
-	if (Tokens.Num() > 0)
-	{
-		HighlightText = FText::FromString(SearchValue);
-		MatchTokens(Tokens);
-	}
-
-	// Insert a fake result to inform user if none found
-	if (ItemsFound.Num() == 0)
-	{
-		ItemsFound.Add(MakeShared<FFindInFlowResult>(LOCTEXT("FlowEditorSearchNoResults", "No Results found").ToString()));
-	}
-
-	TreeView->RequestTreeRefresh();
-
-	for (auto It(ItemsFound.CreateIterator()); It; ++It)
-	{
-		TreeView->SetItemExpansion(*It, true);
-	}
+	OutChildren = InItem->Children;
 }
 
-void SFindInFlow::MatchTokens(const TArray<FString>& Tokens)
-{
-	RootSearchResult.Reset();
-	
-	const UEdGraph* Graph = nullptr;
-	const TSharedPtr<SFlowGraphEditor> FocusedGraphEditor = FlowAssetEditorPtr.Pin()->GetFlowGraph();
-	if (FocusedGraphEditor.IsValid())
-	{
-		Graph = FocusedGraphEditor->GetCurrentGraph();
-	}
-
-	if (Graph == nullptr)
-	{
-		return;
-	}
-	
-	RootSearchResult = MakeShared<FFindInFlowResult>(FString("FlowEditorRoot"));
-
-	for (auto It(Graph->Nodes.CreateConstIterator()); It; ++It)
-	{
-		UEdGraphNode* Node = *It;
-		
-		const FString NodeName = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
-		FSearchResult NodeResult(new FFindInFlowResult(NodeName, RootSearchResult, Node));
-		FString NodeSearchString = NodeName + Node->GetClass()->GetName() + Node->NodeComment;
-
-		if (const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Node))
-		{
-			FString NodeDescription = FlowGraphNode->GetNodeDescription();
-			NodeSearchString += NodeDescription;
-			
-			UFlowNode_SubGraph* SubGraphNode = Cast<UFlowNode_SubGraph>(FlowGraphNode->GetFlowNodeBase());
-			if (bFindInSubGraph && SubGraphNode)
-			{
-				if (const UFlowAsset* FlowAsset = Cast<UFlowAsset>(SubGraphNode->GetAssetToEdit()); FlowAsset && FlowAsset->GetGraph())
-				{
-					for (auto ChildIt(FlowAsset->GetGraph()->Nodes.CreateConstIterator()); ChildIt; ++ChildIt)
-					{
-						MatchTokensInChild(Tokens, *ChildIt, NodeResult);
-					}
-				}
-			}
-		}
-
-		NodeSearchString = NodeSearchString.Replace(TEXT(" "), TEXT(""));
-		const bool bNodeMatchesSearch = StringMatchesSearchTokens(Tokens, NodeSearchString);
-		
-		if ((NodeResult->Children.Num() > 0) || bNodeMatchesSearch)
-		{
-			ItemsFound.Add(NodeResult);
-		}
-	}
-}
-
-void SFindInFlow::MatchTokensInChild(const TArray<FString>& Tokens, UEdGraphNode* Child, FSearchResult ParentNode)
-{
-	if (Child == nullptr)
-	{
-		return;
-	}
-
-	const FString ChildName = Child->GetNodeTitle(ENodeTitleType::ListView).ToString();
-	FString ChildSearchString = ChildName + Child->GetClass()->GetName() + Child->NodeComment;
-	if (const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Child))
-	{
-		FString NodeDescription = FlowGraphNode->GetNodeDescription();
-		ChildSearchString += NodeDescription;
-	}
-	ChildSearchString = ChildSearchString.Replace(TEXT(" "), TEXT(""));
-	if (StringMatchesSearchTokens(Tokens, ChildSearchString))
-	{
-		const FSearchResult DecoratorResult(new FFindInFlowResult(ChildName, ParentNode, Child, true));
-		ParentNode->Children.Add(DecoratorResult);
-	}
-}
-
-TSharedRef<ITableRow> SFindInFlow::OnGenerateRow( FSearchResult InItem, const TSharedRef<STableViewBase>& OwnerTable )
-{
-	return SNew(STableRow< TSharedPtr<FFindInFlowResult> >, OwnerTable)
-		.ToolTip(SNew(SToolTip).Text(InItem->GetToolTipText()))
-		[
-			SNew(SHorizontalBox)
-			+SHorizontalBox::Slot()
-			.VAlign(VAlign_Center)
-			.AutoWidth()
-			[
-				SNew(SBox)
-				.MinDesiredWidth(300)
-				[
-					SNew(SHorizontalBox)
-					+SHorizontalBox::Slot()
-					.AutoWidth()
-					[
-						InItem->CreateIcon()
-					]
-					+SHorizontalBox::Slot()
-					.VAlign(VAlign_Center)
-					.AutoWidth()
-					.Padding(2, 0)
-					[
-						SNew(STextBlock)
-						.Text(FText::FromString(InItem->Value))
-						.HighlightText(HighlightText)
-					]
-				]
-			]
-			+SHorizontalBox::Slot()
-			.VAlign(VAlign_Center)
-			[
-				SNew(STextBlock)
-				.Text(FText::FromString(InItem->GetDescriptionText()))
-				.HighlightText(HighlightText)
-			]
-			+SHorizontalBox::Slot()
-			.AutoWidth()
-			.VAlign(VAlign_Center)
-			[
-				SNew(STextBlock)
-				.Text(FText::FromString(InItem->GetNodeTypeText()))
-				.HighlightText(HighlightText)
-			]
-			+SHorizontalBox::Slot()
-			.HAlign(HAlign_Right)
-			.VAlign(VAlign_Center)
-			[
-				SNew(STextBlock)
-				.Text(FText::FromString(InItem->GetCommentText()))
-				.ColorAndOpacity(FLinearColor::Yellow)
-				.HighlightText(HighlightText)
-			]
-		];
-}
-
-void SFindInFlow::OnGetChildren(FSearchResult InItem, TArray< FSearchResult >& OutChildren)
-{
-	OutChildren += InItem->Children;
-}
-
-void SFindInFlow::OnTreeSelectionChanged(FSearchResult Item , ESelectInfo::Type)
+void SFindInFlow::OnTreeSelectionChanged(FSearchResult Item, ESelectInfo::Type) const
 {
 	if (Item.IsValid())
 	{
-		Item->OnClick(FlowAssetEditorPtr, RootSearchResult);
+		(void)Item->OnClick(FlowAssetEditorPtr);
 	}
 }
 
@@ -435,33 +434,374 @@ void SFindInFlow::OnTreeSelectionDoubleClicked(FSearchResult Item)
 {
 	if (Item.IsValid())
 	{
-		Item->OnDoubleClick(RootSearchResult);
+		(void)Item->OnDoubleClick();
 	}
 }
 
-void SFindInFlow::OnFindInSubGraphStateChanged(ECheckBoxState CheckBoxState)
+void SFindInFlow::OnScopeChanged(TSharedPtr<EFlowSearchScope> NewSelection, ESelectInfo::Type)
 {
-	bFindInSubGraph = CheckBoxState == ECheckBoxState::Checked;
+	SelectedScopeOption = NewSelection;
+	SearchScope = *NewSelection;
+}
+
+void SFindInFlow::OnMaxDepthChanged(const int32 NewDepth)
+{
+	MaxSearchDepth = NewDepth;
+
+	// Save to INI
+	if (UFlowGraphEditorSettings* GraphEditorSettings = GetMutableDefault<UFlowGraphEditorSettings>())
+	{
+		GraphEditorSettings->DefaultMaxSearchDepth = NewDepth;
+		GraphEditorSettings->SaveConfig();
+	}
+}
+
+TSharedRef<ITableRow> SFindInFlow::OnGenerateRow(FSearchResult InItem, const TSharedRef<STableViewBase>& OwnerTable) const
+{
+	return SNew(STableRow<FSearchResult>, OwnerTable)
+		.ToolTip(SNew(SToolTip).Text(InItem->GetToolTipText()))
+		[
+			SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.VAlign(VAlign_Center)
+				.Padding(2, 0)
+				[
+					InItem->CreateIcon()
+				]
+				+ SHorizontalBox::Slot()
+				.VAlign(VAlign_Center)
+				.Padding(4, 0)
+				[
+					SNew(STextBlock)
+						.Text(FText::FromString(InItem->Value))
+						.HighlightText(HighlightText)
+				]
+				+ SHorizontalBox::Slot()
+				.VAlign(VAlign_Center)
+				.Padding(4, 0)
+				[
+					SNew(STextBlock)
+						.Text(FText::FromString(InItem->GetNodeTypeText()))
+						.ColorAndOpacity(FSlateColor(FLinearColor(0.6f, 0.8f, 1.0f)))
+				]
+				+ SHorizontalBox::Slot()
+				.HAlign(HAlign_Right)
+				.VAlign(VAlign_Center)
+				.Padding(4, 0)
+				[
+					SNew(STextBlock)
+						.Text(InItem->GetMatchedCategoriesText())
+						.ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.8f, 0.8f)))
+				]
+		];
+}
+
+TSharedRef<SWidget> SFindInFlow::GenerateScopeWidget(TSharedPtr<EFlowSearchScope> Item)
+{
+	return SNew(STextBlock)
+		.Text(UEnum::GetDisplayValueAsText(*Item.Get()));
+}
+
+FText SFindInFlow::GetCurrentScopeText() const
+{
+	return UEnum::GetDisplayValueAsText(*SelectedScopeOption.Get());
+}
+
+TSharedRef<SWidget> SFindInFlow::MakePinFilterMenu()
+{
+	return SNew(SBorder)
+		.BorderImage(FAppStyle::GetBrush("Menu.Background"))
+		.Padding(10.0f)
+		[
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0, 0, 0, 8)
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("PinFiltersTitle", "Pin Filters"))
+				.Font(FAppStyle::GetFontStyle("NormalFontBold"))
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0, 2)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.VAlign(VAlign_Center)
+				[
+					SNew(SBox)
+					.WidthOverride(82.0f)
+					[
+						SNew(STextBlock)
+						.Text(LOCTEXT("PinDirectionLabel", "Direction"))
+					]
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				[
+					SNew(SSegmentedControl<EFlowSearchPinDirection>)
+					.Value_Lambda([this]() { return PinDirection; })
+					.OnValueChanged(this, &SFindInFlow::OnPinDirectionChanged)
+					+ SSegmentedControl<EFlowSearchPinDirection>::Slot(EFlowSearchPinDirection::Any)
+						.Text(LOCTEXT("PinDirectionAny", "Any"))
+						.ToolTip(LOCTEXT("PinDirectionAnyTooltip", "Match input and output pin names."))
+					+ SSegmentedControl<EFlowSearchPinDirection>::Slot(EFlowSearchPinDirection::Input)
+						.Text(LOCTEXT("PinDirectionInput", "Input"))
+						.ToolTip(LOCTEXT("PinDirectionInputTooltip", "Match input pin names only."))
+					+ SSegmentedControl<EFlowSearchPinDirection>::Slot(EFlowSearchPinDirection::Output)
+						.Text(LOCTEXT("PinDirectionOutput", "Output"))
+						.ToolTip(LOCTEXT("PinDirectionOutputTooltip", "Match output pin names only."))
+				]
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0, 2)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.VAlign(VAlign_Center)
+				[
+					SNew(SBox)
+					.WidthOverride(82.0f)
+					[
+						SNew(STextBlock)
+						.Text(LOCTEXT("PinConnectivityLabel", "Connectivity"))
+					]
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				[
+					SNew(SSegmentedControl<EFlowSearchPinConnectionState>)
+					.Value_Lambda([this]() { return PinConnection; })
+					.OnValueChanged(this, &SFindInFlow::OnPinConnectionChanged)
+					+ SSegmentedControl<EFlowSearchPinConnectionState>::Slot(EFlowSearchPinConnectionState::Any)
+						.Text(LOCTEXT("PinConnectionAny", "Any"))
+						.ToolTip(LOCTEXT("PinConnectionAnyTooltip", "Match connected and unconnected pin names."))
+					+ SSegmentedControl<EFlowSearchPinConnectionState>::Slot(EFlowSearchPinConnectionState::Connected)
+						.Text(LOCTEXT("PinConnectionConnected", "Connected"))
+						.ToolTip(LOCTEXT("PinConnectionConnectedTooltip", "Match connected pin names only."))
+					+ SSegmentedControl<EFlowSearchPinConnectionState>::Slot(EFlowSearchPinConnectionState::Unconnected)
+						.Text(LOCTEXT("PinConnectionUnconnected", "Unconnected"))
+						.ToolTip(LOCTEXT("PinConnectionUnconnectedTooltip", "Match unconnected pin names only."))
+				]
+			]
+		];
+}
+
+FText SFindInFlow::GetPinFilterSummaryText() const
+{
+	TArray<FText> ActiveFilters;
+	if (PinDirection == EFlowSearchPinDirection::Input)
+	{
+		ActiveFilters.Add(LOCTEXT("PinDirectionInputSummary", "Input"));
+	}
+	else if (PinDirection == EFlowSearchPinDirection::Output)
+	{
+		ActiveFilters.Add(LOCTEXT("PinDirectionOutputSummary", "Output"));
+	}
+
+	if (PinConnection == EFlowSearchPinConnectionState::Connected)
+	{
+		ActiveFilters.Add(LOCTEXT("PinConnectionConnectedSummary", "Connected"));
+	}
+	else if (PinConnection == EFlowSearchPinConnectionState::Unconnected)
+	{
+		ActiveFilters.Add(LOCTEXT("PinConnectionUnconnectedSummary", "Unconnected"));
+	}
+
+	if (ActiveFilters.IsEmpty())
+	{
+		return LOCTEXT("PinsAnySummary", "Pins: Any");
+	}
+	return FText::Format(LOCTEXT("PinsSummary", "Pins: {0}"), FText::Join(LOCTEXT("PinsSummaryDelimiter", ", "), ActiveFilters));
+}
+
+FText SFindInFlow::GetPinFilterToolTip() const
+{
+	return ArePinFiltersEnabled()
+		? LOCTEXT("PinFiltersTooltip", "Filter Pin Names matches by direction and connectivity.")
+		: LOCTEXT("PinFiltersDisabledTooltip", "Enable the Pin Names search category to use pin filters.");
+}
+
+bool SFindInFlow::ArePinFiltersEnabled() const
+{
+	return EnumHasAnyFlags(SearchFlags, EFlowSearchFlags::PinNames);
+}
+
+void SFindInFlow::OnPinDirectionChanged(EFlowSearchPinDirection NewDirection)
+{
+	PinDirection = NewDirection;
+	if (UFlowGraphEditorSettings* GraphEditorSettings = GetMutableDefault<UFlowGraphEditorSettings>())
+	{
+		GraphEditorSettings->DefaultSearchPinDirection = NewDirection;
+		GraphEditorSettings->SaveConfig();
+	}
 	InitiateSearch();
 }
 
-bool SFindInFlow::StringMatchesSearchTokens(const TArray<FString>& Tokens, const FString& ComparisonString)
+void SFindInFlow::OnPinConnectionChanged(EFlowSearchPinConnectionState NewConnection)
 {
-	bool bFoundAllTokens = true;
-
-	//search the entry for each token, it must have all of them to pass
-	for (auto TokItr(Tokens.CreateConstIterator()); TokItr; ++TokItr)
+	PinConnection = NewConnection;
+	if (UFlowGraphEditorSettings* GraphEditorSettings = GetMutableDefault<UFlowGraphEditorSettings>())
 	{
-		const FString& Token = *TokItr;
-		if (!ComparisonString.Contains(Token))
-		{
-			bFoundAllTokens = false;
-			break;
-		}
+		GraphEditorSettings->DefaultSearchPinConnection = NewConnection;
+		GraphEditorSettings->SaveConfig();
 	}
-	return bFoundAllTokens;
+	InitiateSearch();
 }
 
-/////////////////////////////////////////////////////
+void SFindInFlow::InitiateSearch()
+{
+	FFlowEditorModule* FlowEditorModule = &FModuleManager::LoadModuleChecked<FFlowEditorModule>("FlowEditor");
+	if (ensure(FlowEditorModule))
+	{
+		FlowEditorModule->RegisterForAssetChanges();
+	}
+
+	SearchResults.Reset();
+	HighlightText = FText::FromString(SearchValue);
+	TreeView->RequestTreeRefresh();
+
+	if (SearchValue.IsEmpty())
+	{
+		return;
+	}
+
+	const TSharedPtr<FFlowAssetEditor> Editor = FlowAssetEditorPtr.Pin();
+	if (!Editor.IsValid())
+	{
+		return;
+	}
+
+	UFlowAsset* CurrentAsset = Editor->GetFlowAsset();
+	if (!CurrentAsset || !CurrentAsset->GetGraph())
+	{
+		return;
+	}
+
+	if (GCompilingBlueprint && SearchScope != EFlowSearchScope::ThisAssetOnly)
+	{
+		const FSearchResult CompilePending = MakeShareable(new FFindInFlowResult(TEXT("Search deferred while Blueprints are compiling")));
+		SearchResults.ItemsFound.Add(CompilePending);
+		TreeView->RequestTreeRefresh();
+		return;
+	}
+
+	FFlowSearchQuery Query;
+	Query.SearchText   = SearchValue;
+	Query.Flags        = SearchFlags;
+	Query.Scope        = SearchScope;
+	Query.MaxDepth     = MaxSearchDepth;
+	Query.ContextAsset = CurrentAsset;
+	Query.PinFilter.Direction = PinDirection;
+	Query.PinFilter.ConnectionState = PinConnection;
+
+	FScopedSlowTask SearchTask(1.0f, LOCTEXT("FlowSearchSlowTask", "Searching Flow assets..."));
+	SearchTask.MakeDialogDelayed(0.5f);
+	float LastReportedProgress = 0.0f;
+	Query.OnAssetSearchProgress = [&SearchTask, &LastReportedProgress](int32 ProcessedAssets, int32 TotalAssets, const FString& CurrentAssetName)
+	{
+		const float CurrentProgress = TotalAssets > 0
+			? FMath::Clamp(static_cast<float>(ProcessedAssets) / static_cast<float>(TotalAssets), 0.0f, 1.0f)
+			: LastReportedProgress;
+		const float ProgressDelta = FMath::Max(CurrentProgress - LastReportedProgress, 0.0f);
+		LastReportedProgress = CurrentProgress;
+		SearchTask.EnterProgressFrame(ProgressDelta, CurrentAssetName.IsEmpty()
+			? LOCTEXT("FlowSearchProgress", "Searching Flow assets...")
+			: FText::Format(LOCTEXT("FlowSearchProgressAsset", "Searching {0}..."), FText::FromString(CurrentAssetName)));
+	};
+
+	TArray<FFlowSearchResultItem> RawResults;
+	FFlowSearch::Search(Query, RawResults);
+
+	// Each result goes under the root of its searched asset, nested in one row per SubGraph node on its path.
+	TMap<FSoftObjectPath, FSearchResult> AssetRoots;
+	TMap<TPair<FFindInFlowResult*, FGuid>, FSearchResult> SubgraphRows;
+	for (const FFlowSearchResultItem& Item : RawResults)
+	{
+		const FSoftObjectPath& RootAssetPath = Item.SubgraphPath.IsEmpty() ? Item.AssetPath : Item.SubgraphPath[0].OwnerAssetPath;
+		FSearchResult& AssetRoot = AssetRoots.FindOrAdd(RootAssetPath);
+		if (!AssetRoot.IsValid())
+		{
+			UFlowAsset* Asset = Cast<UFlowAsset>(RootAssetPath.TryLoad());
+			const FString AssetName = Asset ? Asset->GetName() : RootAssetPath.GetAssetName();
+			AssetRoot = MakeShareable(new FFindInFlowResult(AssetName, Asset));
+		}
+
+		FSearchResult ParentRow = AssetRoot;
+		for (int32 LinkIndex = 0; LinkIndex < Item.SubgraphPath.Num(); ++LinkIndex)
+		{
+			const FFlowSearchSubgraphLink& Link = Item.SubgraphPath[LinkIndex];
+			FSearchResult& SubgraphRow = SubgraphRows.FindOrAdd(MakeTuple(ParentRow.Get(), Link.SubGraphNodeGuid));
+			if (!SubgraphRow.IsValid())
+			{
+				const FSoftObjectPath& SubAssetPath = Item.SubgraphPath.IsValidIndex(LinkIndex + 1)
+					? Item.SubgraphPath[LinkIndex + 1].OwnerAssetPath
+					: Item.AssetPath;
+				UFlowAsset* SubAsset = Cast<UFlowAsset>(SubAssetPath.TryLoad());
+				const FString SubAssetName = SubAsset ? SubAsset->GetName() : SubAssetPath.GetAssetName();
+				UEdGraphNode* SubGraphNode = FindGraphNode(Cast<UFlowAsset>(Link.OwnerAssetPath.TryLoad()), Link.SubGraphNodeGuid);
+
+				SubgraphRow = MakeShareable(new FFindInFlowResult(SubAssetName + TEXT(" (SubGraph)"), ParentRow, SubGraphNode, true, SubAsset));
+				ParentRow->Children.Add(SubgraphRow);
+			}
+			ParentRow = SubgraphRow;
+		}
+
+		FSearchResult ResultItem = MakeResultItem(Item);
+		ResultItem->Parent = ParentRow;
+		ParentRow->Children.Add(ResultItem);
+	}
+
+	for (TPair<FSoftObjectPath, FSearchResult>& AssetRoot : AssetRoots)
+	{
+		SearchResults.ItemsFound.Add(AssetRoot.Value);
+
+		// Auto-expand the current asset's group.
+		if (AssetRoot.Key == FSoftObjectPath(CurrentAsset))
+		{
+			TreeView->SetItemExpansion(AssetRoot.Value, true);
+		}
+	}
+
+	if (SearchResults.ItemsFound.IsEmpty())
+	{
+		const FSearchResult NoResults = MakeShareable(new FFindInFlowResult(TEXT("No results found")));
+		SearchResults.ItemsFound.Add(NoResults);
+	}
+
+	TreeView->RequestTreeRefresh();
+}
+
+SFindInFlow::FSearchResult SFindInFlow::MakeResultItem(const FFlowSearchResultItem& Item)
+{
+	UFlowAsset* Asset   = Cast<UFlowAsset>(Item.AssetPath.TryLoad());
+	UEdGraphNode* EdNode = FindGraphNode(Asset, Item.NodeGuid);
+
+	FSearchResult Result = MakeShareable(new FFindInFlowResult(Item.NodeTitle, nullptr, EdNode, Item.bIsSubGraphNode, Asset));
+	Result->MatchedFlags          = Item.MatchedFlags;
+	Result->MatchedPropertySnippet = Item.MatchedSnippet;
+	return Result;
+}
+
+UEdGraphNode* SFindInFlow::FindGraphNode(const UFlowAsset* Asset, const FGuid& NodeGuid)
+{
+	if (Asset && Asset->GetGraph())
+	{
+		for (UEdGraphNode* Node : Asset->GetGraph()->Nodes)
+		{
+			if (Node && Node->NodeGuid == NodeGuid)
+			{
+				return Node;
+			}
+		}
+	}
+
+	return nullptr;
+}
 
 #undef LOCTEXT_NAMESPACE

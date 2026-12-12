@@ -1,6 +1,6 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/Actor/FlowNode_NotifyActor.h"
+
 #include "FlowComponent.h"
 #include "FlowSubsystem.h"
 
@@ -9,11 +9,7 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowNode_NotifyActor)
 
-UFlowNode_NotifyActor::UFlowNode_NotifyActor(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, MatchType(EGameplayContainerMatchType::All)
-	, bExactMatch(true)
-	, NetMode(EFlowNetMode::Authority)
+UFlowNode_NotifyActor::UFlowNode_NotifyActor()
 {
 #if WITH_EDITOR
 	Category = TEXT("Actor");
@@ -48,5 +44,14 @@ EDataValidationResult UFlowNode_NotifyActor::ValidateNode()
 	}
 
 	return EDataValidationResult::Valid;
+}
+
+const FFlowAgentDoc& UFlowNode_NotifyActor::GetAgentDoc() const
+{
+	static const FFlowAgentDoc Doc = MakeAgentDoc(
+		/*Guidance*/ TEXT("Set bExactMatch carefully - disabling it can become expensive, since the search cost then scales with the total number of registered Gameplay Tags rather than just this node's tags."),
+		/*Tags*/     { TEXT("actor"), TEXT("notify"), TEXT("event") },
+		/*Articles*/ {  });
+	return Doc;
 }
 #endif

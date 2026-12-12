@@ -1,11 +1,12 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
-#include "Nodes/FlowNode.h"
+#include "Nodes/Graph/FlowNode_DefineProperties.h"
 #include "FlowNode_Log.generated.h"
 
-// Variant of ELogVerbosity
+/**
+ * Variant of ELogVerbosity.
+ */
 UENUM(BlueprintType)
 enum class EFlowLogVerbosity : uint8
 {
@@ -18,37 +19,58 @@ enum class EFlowLogVerbosity : uint8
 };
 
 /**
- * Adds message to log
+ * Adds message to developer log
  * Optionally shows message on screen
  */
 UCLASS(NotBlueprintable, meta = (DisplayName = "Log", Keywords = "print"))
-class FLOW_API UFlowNode_Log : public UFlowNode
+class FLOW_API UFlowNode_Log : public UFlowNode_DefineProperties
 {
-	GENERATED_UCLASS_BODY()
-	
+	GENERATED_BODY()
+
+public:
+	UFlowNode_Log();
+
 private:
-	// The message to write to the log
-	// (if the Message input pin is not connected to another source)
+	/* The message to write to the log.
+	 * If the Message input pin is not connected to another source. */
 	UPROPERTY(EditAnywhere, Category = "Flow", meta = (DefaultForInputFlowPin, FlowPinType = String))
 	FString Message;
 
 	UPROPERTY(EditAnywhere, Category = "Flow")
-	EFlowLogVerbosity Verbosity;
+	EFlowLogVerbosity Verbosity = EFlowLogVerbosity::Warning;
 
 	UPROPERTY(EditAnywhere, Category = "Flow")
-	bool bPrintToScreen;
+	bool bPrintToScreen = true;
 
 	UPROPERTY(EditAnywhere, Category = "Flow", meta = (EditCondition = "bPrintToScreen", EditConditionHides))
-	float Duration;
+	float Duration = 5.0f;
 
 	UPROPERTY(EditAnywhere, Category = "Flow", meta = (EditCondition = "bPrintToScreen", EditConditionHides))
-	FColor TextColor;
+	FColor TextColor = FColor::Yellow;
+
+public:
+	// IFlowCoreExecutableInterface
+	virtual void ExecuteInput(const FName& PinName) override;
+	// --
+
+#if WITH_EDITOR
+	// UObject
+	virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
+	// --
+
+	// UFlowNodeBase
+	virtual void OnEditorPinConnectionsChanged(const TArray<FFlowPinConnectionChange>& Changes) override;
+	// --
 
 protected:
-	virtual void ExecuteInput(const FName& PinName) override;
+	virtual void UpdateNodeConfigText_Implementation() override;
+#endif
+
+public:
+	EFlowLogVerbosity GetVerbosity() const { return Verbosity; }
 
 #if WITH_EDITOR
 public:
-	virtual void UpdateNodeConfigText_Implementation() override;
+	virtual const FFlowAgentDoc& GetAgentDoc() const override;
 #endif
 };

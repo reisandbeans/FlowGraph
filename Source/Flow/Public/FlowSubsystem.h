@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "GameFramework/Actor.h"
@@ -9,8 +8,7 @@
 #include "FlowComponent.h"
 #include "FlowSubsystem.generated.h"
 
-class UFlowAsset;
-class UFlowNode_SubGraph;
+class IFlowDataPinValueSupplierInterface;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FSimpleFlowEvent);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FSimpleFlowComponentEvent, UFlowComponent*, Component);
@@ -30,13 +28,19 @@ class FLOW_API UFlowSubsystem : public UGameInstanceSubsystem
 	GENERATED_BODY()
 
 public:
-	UFlowSubsystem();
-
 	friend class UFlowAsset;
 	friend class UFlowComponent;
 	friend class UFlowNode_SubGraph;
 
-private:
+	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
+	virtual UWorld* GetWorld() const override;
+
+	virtual void Deinitialize() override;
+
+//////////////////////////////////////////////////////////////////////////
+// Lifetime cycle of Flow Asset instances
+
+protected:
 	/* All asset templates with active instances */
 	UPROPERTY()
 	TArray<TObjectPtr<UFlowAsset>> InstancedTemplates;
@@ -50,6 +54,7 @@ private:
 	TMap<TObjectPtr<UFlowNode_SubGraph>, TObjectPtr<UFlowAsset>> InstancedSubFlows;
 
 #if !UE_BUILD_SHIPPING
+
 public:
 	/* Called after creating the first instance of given Flow Asset */
 	static FNativeFlowAssetEvent OnInstancedTemplateAdded;
@@ -58,22 +63,13 @@ public:
 	static FNativeFlowAssetEvent OnInstancedTemplateRemoved;
 #endif
 
-protected:
-	UPROPERTY()
-	TObjectPtr<UFlowSaveGame> LoadedSaveGame;
-
 public:
-	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
-
-	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
-	virtual void Deinitialize() override;
-
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem")
 	virtual void AbortActiveFlows();
 
 	/* Start the root Flow, graph that will eventually instantiate next Flow Graphs through the SubGraph node */
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem", meta = (DefaultToSelf = "Owner"))
-	virtual void StartRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const bool bAllowMultipleInstances = true);
+	virtual void StartRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const TScriptInterface<IFlowDataPinValueSupplierInterface> DataPinValueSupplier, const bool bAllowMultipleInstances = true);
 
 	virtual UFlowAsset* CreateRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const bool bAllowMultipleInstances = true, const FString& NewInstanceName = FString());
 
@@ -81,20 +77,28 @@ public:
 	 * Nodes have opportunity to terminate themselves differently if Flow Graph has been aborted
 	 * Example: Spawn node might despawn all actors if Flow Graph is aborted, not completed */
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem", meta = (DefaultToSelf = "Owner"))
-	virtual void FinishRootFlow(UObject* Owner, UFlowAsset* TemplateAsset, const EFlowFinishPolicy FinishPolicy);
+	virtual void FinishAndDeinitializeRootFlow(UObject* Owner, UFlowAsset* TemplateAsset, const EFlowFinishPolicy FinishPolicy);
 
 	/* Finish Policy value is read by Flow Node
 	 * Nodes have opportunity to terminate themselves differently if Flow Graph has been aborted
 	 * Example: Spawn node might despawn all actors if Flow Graph is aborted, not completed */
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem", meta = (DefaultToSelf = "Owner"))
-	virtual void FinishAllRootFlows(UObject* Owner, const EFlowFinishPolicy FinishPolicy);
+	virtual void FinishAndDeinitializeAllRootFlows(UObject* Owner, const EFlowFinishPolicy FinishPolicy);
 
 protected:
+	virtual void FinishAndDeinitializeInstance(UFlowAsset* InstanceToFinish, const EFlowFinishPolicy FinishPolicy);
+
 	UFlowAsset* CreateSubFlow(UFlowNode_SubGraph* SubGraphNode, const FString& SavedInstanceName = FString(), const bool bPreloading = false);
-	void RemoveSubFlow(UFlowNode_SubGraph* SubGraphNode, const EFlowFinishPolicy FinishPolicy);
+
+	/* Finishes the SubFlow running in the SubGraphNode.
+	 * Optionally: deinitialize instance and remove Flow Asset instance. */
+	void FinishSubFlow(UFlowNode_SubGraph* SubGraphNode, const EFlowFinishPolicy FinishPolicy, const bool bRemoveInstance);
 
 public:
-	UFlowAsset* CreateFlowInstance(const TWeakObjectPtr<UObject> Owner, UFlowAsset* LoadedFlowAsset, FString NewInstanceName = FString());
+	/* OwningFlowInstance supplies the parent whose root context the new instance should share.
+	 * bStartReplication registers the instance as a replicated subobject of Owner right after creation.
+	 * SubGraph instance starts replication on its activation instead, so a preloaded instance isn't sent to clients. */
+	UFlowAsset* CreateFlowInstance(const TWeakObjectPtr<UObject> Owner, UFlowAsset* LoadedFlowAsset, FString NewInstanceName = FString(), const bool bStartReplication = true, UFlowAsset* OwningFlowInstance = nullptr);
 
 protected:
 	virtual void AddInstancedTemplate(UFlowAsset* Template);
@@ -104,7 +108,7 @@ public:
 	/* Returns all assets instanced by object from another system like World Settings */
 	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
 	TMap<UObject*, UFlowAsset*> GetRootInstances() const;
-	
+
 	/* Returns asset instanced by specific object */
 	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
 	TSet<UFlowAsset*> GetRootInstancesByOwner(const UObject* Owner) const;
@@ -116,19 +120,26 @@ public:
 	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
 	const TMap<UFlowNode_SubGraph*, UFlowAsset*>& GetInstancedSubFlows() const { return ObjectPtrDecay(InstancedSubFlows); }
 
-	virtual UWorld* GetWorld() const override;
-
 //////////////////////////////////////////////////////////////////////////
 // SaveGame support
 
+protected:
+	UPROPERTY(Transient)
+	TObjectPtr<UFlowSaveGame> LoadedSaveGame;
+
+public:
 	UPROPERTY(BlueprintAssignable, Category = "FlowSubsystem")
 	FSimpleFlowEvent OnSaveGame;
 
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem")
 	virtual void OnGameSaved(UFlowSaveGame* SaveGame);
 
+	virtual void OnGameSaved(TArray<FFlowComponentSaveData>& FlowComponents, TArray<FFlowAssetSaveData>& FlowInstances);
+
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem")
 	virtual void OnGameLoaded(UFlowSaveGame* SaveGame);
+
+	virtual void OnGameLoaded(TArray<FFlowComponentSaveData>& FlowComponents, TArray<FFlowAssetSaveData>& FlowInstances);
 
 	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem")
 	virtual UFlowAsset* LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const FString& SavedAssetInstanceName, const bool bAllowMultipleInstances);
@@ -138,6 +149,12 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
 	UFlowSaveGame* GetLoadedSaveGame() const { return LoadedSaveGame; }
+
+	virtual const FFlowComponentSaveData* GetLoadedComponentRecord(const UFlowComponent* Component) const;
+	virtual const FFlowAssetSaveData* GetLoadedAssetRecord(const UObject* Owner, const UFlowAsset* Asset, const FString& SavedAssetInstanceName) const;
+
+	UFUNCTION(BlueprintCallable, Category = "FlowSubsystem")
+	virtual void ClearLoadedSaveGame();
 
 //////////////////////////////////////////////////////////////////////////
 // Component Registry
@@ -238,6 +255,22 @@ public:
 	TMap<AActor*, UFlowComponent*> GetFlowActorsAndComponentsByTags(const FGameplayTagContainer Tags, const EGameplayContainerMatchType MatchType, const TSubclassOf<AActor> ActorClass, const bool bExactMatch = true) const;
 
 	/**
+	 * Returns all registered Flow Components identified by given Identity.
+	 * Note: Class filters are never loaded by this query.
+	 * @param Identity Identity that describes Component and Actor pair
+	 */
+	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
+	TSet<UFlowComponent*> GetFlowComponentsByIdentity(const struct FFlowIdentity& Identity) const;
+
+	/**
+	 * Returns all registered actors with Flow Component identified by given Identity.
+	 * Note: Class filters are never loaded by this query.
+	 * @param Identity Identity that describes Component and Actor pair
+	 */
+	UFUNCTION(BlueprintPure, Category = "FlowSubsystem")
+	TSet<AActor*> GetFlowActorsByIdentity(const FFlowIdentity& Identity) const;
+
+	/**
 	 * Returns all registered Flow Components identified by given tag
 	 * 
 	 * @tparam T Only components matching this class we'll be returned
@@ -255,12 +288,9 @@ public:
 		TSet<TWeakObjectPtr<T>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (T* ComponentOfClass = Cast<T>(Component.Get()))
 			{
-				if (T* ComponentOfClass = Cast<T>(Component))
-				{
-					Result.Emplace(ComponentOfClass);
-				}
+				Result.Emplace(ComponentOfClass);
 			}
 		}
 
@@ -286,12 +316,9 @@ public:
 		TSet<TWeakObjectPtr<T>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (T* ComponentOfClass = Cast<T>(Component.Get()))
 			{
-				if (T* ComponentOfClass = Cast<T>(Component))
-				{
-					Result.Emplace(ComponentOfClass);
-				}
+				Result.Emplace(ComponentOfClass);
 			}
 		}
 
@@ -316,9 +343,9 @@ public:
 		TSet<TWeakObjectPtr<T>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (const UFlowComponent* FlowComponent = Component.Get())
 			{
-				if (T* ActorOfClass = Cast<T>(Component->GetOwner()))
+				if (T* ActorOfClass = Cast<T>(FlowComponent->GetOwner()))
 				{
 					Result.Emplace(ActorOfClass);
 				}
@@ -347,9 +374,9 @@ public:
 		TSet<TWeakObjectPtr<T>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (const UFlowComponent* FlowComponent = Component.Get())
 			{
-				if (T* ActorOfClass = Cast<T>(Component->GetOwner()))
+				if (T* ActorOfClass = Cast<T>(FlowComponent->GetOwner()))
 				{
 					Result.Emplace(ActorOfClass);
 				}
@@ -379,10 +406,10 @@ public:
 		TMap<TWeakObjectPtr<ActorT>, TWeakObjectPtr<ComponentT>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (UFlowComponent* FlowComponent = Component.Get())
 			{
-				ComponentT* ComponentOfClass = Cast<ComponentT>(Component);
-				ActorT* ActorOfClass = Cast<ActorT>(Component->GetOwner());
+				ComponentT* ComponentOfClass = Cast<ComponentT>(FlowComponent);
+				ActorT* ActorOfClass = Cast<ActorT>(FlowComponent->GetOwner());
 				if (ComponentOfClass && ActorOfClass)
 				{
 					Result.Emplace(ActorOfClass, ComponentOfClass);
@@ -414,10 +441,10 @@ public:
 		TMap<TWeakObjectPtr<ActorT>, TWeakObjectPtr<ComponentT>> Result;
 		for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 		{
-			if (Component.IsValid())
+			if (UFlowComponent* FlowComponent = Component.Get())
 			{
-				ComponentT* ComponentOfClass = Cast<ComponentT>(Component);
-				ActorT* ActorOfClass = Cast<ActorT>(Component->GetOwner());
+				ComponentT* ComponentOfClass = Cast<ComponentT>(FlowComponent);
+				ActorT* ActorOfClass = Cast<ActorT>(FlowComponent->GetOwner());
 				if (ComponentOfClass && ActorOfClass)
 				{
 					Result.Emplace(ActorOfClass, ComponentOfClass);

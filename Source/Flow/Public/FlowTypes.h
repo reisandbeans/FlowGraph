@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "GameplayTagContainer.h"
@@ -38,12 +37,21 @@ enum class EFlowNodeState : uint8
 	Max UMETA(Hidden),
 	Invalid UMETA(Hidden),
 	Min = 0 UMETA(Hidden),
+
+	// State subrange for states that count as "Finished"
+	FinishedFirst = Completed UMETA(Hidden),
+	FinishedLast = Aborted UMETA(Hidden),
 };
 FLOW_ENUM_RANGE_VALUES(EFlowNodeState)
 
-// Finish Policy value is read by Flow Node
-// Nodes have opportunity to terminate themselves differently if Flow Graph has been aborted
-// Example: Spawn node might despawn all actors if Flow Graph is aborted, not completed
+namespace EFlowNodeState_Classifiers
+{
+	FORCEINLINE bool IsFinishedState(const EFlowNodeState State) { return FLOW_IS_ENUM_IN_SUBRANGE(State, EFlowNodeState::Finished); }
+}
+
+/* Finish Policy value is read by Flow Node
+ * Nodes have opportunity to terminate themselves differently if Flow Graph has been aborted
+ * Example: Spawn node might despawn all actors if Flow Graph is aborted, not completed */
 UENUM(BlueprintType)
 enum class EFlowFinishPolicy : uint8
 {
@@ -51,12 +59,21 @@ enum class EFlowFinishPolicy : uint8
 	Abort
 };
 
+/* What happens to the Flow Asset instance created by SubGraph node after the SubGraph finished. */
+UENUM(BlueprintType)
+enum class ESubGraphFinishPolicy : uint8
+{
+	Deinitialize	UMETA(ToolTip = "SubGraph instance is deinitialized immediately after finishing."),
+	Keep			UMETA(ToolTip = "SubGraph instance stays initialized until its parent Flow Asset deinitializes or the SubGraph node runs again."),
+	Reuse			UMETA(ToolTip = "SubGraph instance stays initialized after finishing; when the SubGraph node runs again, the same instance is restarted instead of replaced.")
+};
+
 UENUM(BlueprintType)
 enum class EFlowSignalMode : uint8
 {
-	Enabled		UMETA(ToolTip = "Default state, node is fully executed."),
-	Disabled	UMETA(ToolTip = "No logic executed, any Input Pin activation is ignored. Node instantly enters a deactivated state."),
-	PassThrough UMETA(ToolTip = "Internal node logic not executed. All connected outputs are triggered, node finishes its work.")
+	Enabled			UMETA(ToolTip = "Default state, node is fully executed."),
+	Disabled		UMETA(ToolTip = "No logic executed, any Input Pin activation is ignored. Node instantly enters a deactivated state."),
+	PassThrough		UMETA(ToolTip = "Internal node logic not executed. All connected outputs are triggered, node finishes its work.")
 };
 
 UENUM(BlueprintType)
@@ -102,7 +119,8 @@ UENUM(BlueprintType)
 enum class EFlowOnScreenMessageType : uint8
 {
 	Temporary,
-	Permanent
+	Permanent,
+	Disabled
 };
 
 UENUM(BlueprintType)
@@ -160,3 +178,18 @@ namespace EFlowForEachAddOnFunctionReturnValue_Classifiers
 {
 	FORCEINLINE bool ShouldContinueForEach(EFlowForEachAddOnFunctionReturnValue Result) { return FLOW_IS_ENUM_IN_SUBRANGE(Result, EFlowForEachAddOnFunctionReturnValue::ContinueForEach); }
 }
+
+UENUM()
+enum class EFlowForEachAddOnChildRule : int8
+{
+	// Apply the Function to all child addons (and children of addons, etc.)
+	AllChildren,
+
+	// Apply the Function to immediate child addons only (do not apply to their children)
+	ImmediateChildrenOnly,
+
+	Max UMETA(Hidden),
+	Invalid = -1 UMETA(Hidden),
+	Min = 0 UMETA(Hidden),
+};
+FLOW_ENUM_RANGE_VALUES(EFlowForEachAddOnChildRule);

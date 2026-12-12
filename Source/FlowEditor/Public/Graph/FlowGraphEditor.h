@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "GraphEditor.h"
@@ -8,21 +7,28 @@
 #include "FlowGraph.h"
 
 class FFlowAssetEditor;
+class FFlowSubGraphExtractionTool;
 class IDetailsView;
+class UEdGraphPin;
 class UFlowDebuggerSubsystem;
+struct FFlowBreakpoint;
 
 /**
- *
+ * Flow-specific implementation of engine's Graph Editor.
  */
 class FLOWEDITOR_API SFlowGraphEditor : public SGraphEditor
 {
+	friend class FFlowSubGraphExtractionTool;
+
 public:
 	SLATE_BEGIN_ARGS(SFlowGraphEditor)
+		: _CanEditInPIE(false)
 		{
 		}
 
 		SLATE_ARGUMENT(FGraphEditorEvents, GraphEvents)
 		SLATE_ARGUMENT(TSharedPtr<IDetailsView>, DetailsView)
+		SLATE_ARGUMENT(bool, CanEditInPIE)
 	SLATE_END_ARGS()
 
 protected:
@@ -31,33 +37,32 @@ protected:
 	TWeakPtr<FFlowAssetEditor> FlowAssetEditor;
 	TSharedPtr<IDetailsView> DetailsView;
 	TSharedPtr<FUICommandList> CommandList;
+	bool bCanEditInPIE = false;
 
 	TWeakObjectPtr<UFlowDebuggerSubsystem> DebuggerSubsystem;
 
 public:
 	void Construct(const FArguments& InArgs, const TSharedPtr<FFlowAssetEditor> InAssetEditor);
 
+	virtual void CreateDebugMenu();
 	virtual void BindGraphCommands();
 
 	virtual FGraphAppearanceInfo GetGraphAppearanceInfo() const;
 	virtual FText GetCornerText() const;
+	virtual FText GetPIENotifyText() const;
 
 private:
 	static void UndoGraphAction();
 	static void RedoGraphAction();
 
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 6
-	static FReply OnSpawnGraphNodeByShortcut(FInputChord InChord, const FVector2D& InPosition, UEdGraph* InGraph);
-#else
 	static FReply OnSpawnGraphNodeByShortcut(FInputChord InChord, const FVector2f& InPosition, UEdGraph* InGraph);
-#endif
 
 	void OnCreateComment() const;
 
 public:
 	virtual bool IsTabFocused() const;
-	
-	static bool CanEdit();
+
+	bool CanEdit() const;
 	static bool IsPIE();
 	static bool IsPlaySessionPaused();
 
@@ -69,7 +74,7 @@ protected:
 public:
 	FOnSelectionChanged OnSelectionChangedEvent;
 
-	TSet<UFlowGraphNode*> GetSelectedFlowNodes() const;
+	TArray<UFlowGraphNode*> GetSelectedFlowNodes() const;
 
 protected:
 	virtual bool CanSelectAllNodes() const { return true; }
@@ -80,7 +85,7 @@ protected:
 	virtual bool CanDeleteNodes() const;
 
 	virtual void CopySelectedNodes() const;
-	static void PrepareFlowGraphNodeForCopy(UFlowGraphNode& FlowGraphNode, const int32 ParentEdNodeIndex, FGraphPanelSelectionSet& NewSelectedNodes);
+	static void PrepareFlowGraphNodeForCopy(UFlowGraphNode& FlowGraphNode, const FGuid& ParentGuid, FGraphPanelSelectionSet& NewSelectedNodes);
 	virtual bool CanCopyNodes() const;
 
 	virtual void CutSelectedNodes();
@@ -88,15 +93,24 @@ protected:
 
 	virtual void PasteNodes();
 
-	static bool CanPasteNodesAsSubNodes(const TSet<UEdGraphNode*>& NodesToPaste, const UFlowGraphNode& PasteTargetNode);
-	static TSet<UEdGraphNode*> ImportNodesToPasteFromClipboard(UFlowGraph& FlowGraph, FString& OutTextToImport);
-	TArray<UFlowGraphNode*> DerivePasteTargetNodesFromSelectedNodes() const;
+public:
+	virtual void PasteNodesHere(const FVector2f& Location);
+
+protected:
+	virtual void ClipboardCopy(const FString& Text) const;
+	virtual void ClipboardPaste(FString& OutText) const;
+
+	TSet<UEdGraphNode*> ImportNodesToPasteFromClipboard(UFlowGraph& FlowGraph, FString& OutTextToImport) const;
+	TSet<UEdGraphNode*> ImportAndValidatePastedNodes(FString& OutTextToImport, TMap<FGuid, UFlowGraphNode*>& OutSourceGuidToPastedNode, const UFlowGraphNode* AddOnPasteTarget) const;
+	void PreparePastedNodesForPaste(const TSet<UEdGraphNode*>& NodesToPaste, const FVector2f& Location);
+	static void AttachPastedSubNodes(const TSet<UEdGraphNode*>& NodesToPaste, const TMap<FGuid, UFlowGraphNode*>& SourceGuidToPastedNode, UFlowGraphNode* AddOnPasteTarget);
 
 public:
-	virtual void PasteNodesHere(const FVector2D& Location);
 	virtual bool CanPasteNodes() const;
 
 protected:
+	static bool CanPasteNodesAsSubNodes(const TSet<UEdGraphNode*>& NodesToPaste, const UFlowGraphNode& PasteTargetNode);
+
 	virtual void DuplicateNodes();
 	virtual bool CanDuplicateNodes() const;
 
@@ -105,6 +119,15 @@ protected:
 
 	virtual void ReconstructNode() const;
 	virtual bool CanReconstructNode() const;
+
+	virtual void ExtractToSubGraph();
+	virtual bool CanExtractToSubGraph() const;
+
+	// ---- Pin breakpoint helpers ----
+	static bool GetValidExecBreakpointPinContext(const UEdGraphPin* Pin, FGuid& OutNodeGuid, FName& OutPinName);
+	static const FFlowBreakpoint* FindPinBreakpoint(UFlowDebuggerSubsystem* InDebuggerSubsystem, const UEdGraphPin* Pin);
+	static bool HasPinBreakpoint(UFlowDebuggerSubsystem* InDebuggerSubsystem, const UEdGraphPin* Pin);
+	static bool HasEnabledPinBreakpoint(UFlowDebuggerSubsystem* InDebuggerSubsystem, const UEdGraphPin* Pin);
 
 private:
 	void AddInput() const;
@@ -145,6 +168,15 @@ private:
 
 	bool CanToggleBreakpoint() const;
 	bool CanTogglePinBreakpoint();
+
+	void EnableAllBreakpoints() const;
+	bool HasAnyDisabledBreakpoints() const;
+
+	void DisableAllBreakpoints() const;
+	bool HasAnyEnabledBreakpoints() const;
+
+	void RemoveAllBreakpoints() const;
+	bool HasAnyBreakpoints() const;
 
 	void SetSignalMode(const EFlowSignalMode Mode) const;
 	bool CanSetSignalMode(const EFlowSignalMode Mode) const;

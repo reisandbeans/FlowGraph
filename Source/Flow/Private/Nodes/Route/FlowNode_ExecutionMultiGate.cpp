@@ -1,23 +1,23 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/Route/FlowNode_ExecutionMultiGate.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowNode_ExecutionMultiGate)
 
-UFlowNode_ExecutionMultiGate::UFlowNode_ExecutionMultiGate(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, StartIndex(INDEX_NONE)
+UFlowNode_ExecutionMultiGate::UFlowNode_ExecutionMultiGate()
 {
 #if WITH_EDITOR
 	Category = TEXT("Route");
 	NodeDisplayStyle = FlowNodeStyle::Logic;
 #endif
 
-	FString ResetPinTooltip = TEXT("Finish work of this node.");
-	ResetPinTooltip += LINE_TERMINATOR;
-	ResetPinTooltip += TEXT("Calling In input will start triggering output pins once again.");
+	FFlowPin ResetPin(TEXT("Reset"));
+#if WITH_EDITORONLY_DATA
+	ResetPin.PinToolTip = TEXT("Finish work of this node.");
+	ResetPin.PinToolTip += LINE_TERMINATOR;
+	ResetPin.PinToolTip += TEXT("Calling In input will start triggering output pins once again.");
+#endif
+	InputPins.Add(ResetPin);
 
-	InputPins.Add(FFlowPin(TEXT("Reset"), ResetPinTooltip));
 	SetNumberedOutputPins(0, 1);
 	AllowedSignalModes = {EFlowSignalMode::Enabled, EFlowSignalMode::Disabled};
 }
@@ -96,7 +96,7 @@ void UFlowNode_ExecutionMultiGate::Cleanup()
 {
 	NextOutput = 0;
 	Completed.Reset();
-	
+
 	Super::Cleanup();
 }
 
@@ -139,5 +139,16 @@ FString UFlowNode_ExecutionMultiGate::GetNodeDescription() const
 	}
 
 	return Result;
+}
+#endif
+
+#if WITH_EDITOR
+const FFlowAgentDoc& UFlowNode_ExecutionMultiGate::GetAgentDoc() const
+{
+	static const FFlowAgentDoc Doc = MakeAgentDoc(
+		/*Guidance*/ TEXT("Enable bLoop to allow the cycle to wrap back to already-fired outputs without an explicit Reset; leave it off if each output should only ever fire once. StartIndex chooses which pin fires first."),
+		/*Tags*/     { TEXT("route"), TEXT("multigate"), TEXT("random") },
+		/*Articles*/ {  });
+	return Doc;
 }
 #endif

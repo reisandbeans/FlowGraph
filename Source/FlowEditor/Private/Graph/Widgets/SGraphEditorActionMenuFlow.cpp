@@ -1,6 +1,6 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Graph/Widgets/SGraphEditorActionMenuFlow.h"
+
 #include "Graph/FlowGraphSchema.h"
 
 #include "EdGraph/EdGraph.h"
@@ -9,16 +9,12 @@
 #include "HAL/PlatformCrt.h"
 #include "Layout/Margin.h"
 #include "Misc/Attribute.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "SGraphActionMenu.h"
 #include "Styling/AppStyle.h"
 #include "Templates/Casts.h"
 #include "Types/SlateStructs.h"
 #include "Widgets/Layout/SBox.h"
-
-SGraphEditorActionMenuFlow::~SGraphEditorActionMenuFlow()
-{
-	OnClosedCallback.ExecuteIfBound();
-}
 
 void SGraphEditorActionMenuFlow::Construct(const FArguments& InArgs)
 {
@@ -48,6 +44,43 @@ void SGraphEditorActionMenuFlow::Construct(const FArguments& InArgs)
 	);
 }
 
+SGraphEditorActionMenuFlow::~SGraphEditorActionMenuFlow()
+{
+	OnClosedCallback.ExecuteIfBound();
+}
+
+TSharedRef<SEditableTextBox> SGraphEditorActionMenuFlow::GetFilterTextBox()
+{
+	return GraphActionMenu->GetFilterTextBox();
+}
+
+void SGraphEditorActionMenuFlow::OnActionSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& SelectedAction, ESelectInfo::Type InSelectionType)
+{
+	if (InSelectionType == ESelectInfo::OnMouseClick || InSelectionType == ESelectInfo::OnKeyPress || SelectedAction.Num() == 0)
+	{
+		bool bDoDismissMenus = false;
+
+		if (GraphObj)
+		{
+			for (int32 ActionIndex = 0; ActionIndex < SelectedAction.Num(); ActionIndex++)
+			{
+				TSharedPtr<FEdGraphSchemaAction> CurrentAction = SelectedAction[ActionIndex];
+
+				if (CurrentAction.IsValid())
+				{
+					CurrentAction->PerformAction(GraphObj, DraggedFromPins, NewNodePosition);
+					bDoDismissMenus = true;
+				}
+			}
+		}
+
+		if (bDoDismissMenus)
+		{
+			FSlateApplication::Get().DismissAllMenus();
+		}
+	}
+}
+
 void SGraphEditorActionMenuFlow::CollectAllActions(FGraphActionListBuilderBase& OutAllActions)
 {
 	// Build up the context object
@@ -71,40 +104,4 @@ void SGraphEditorActionMenuFlow::CollectAllActions(FGraphActionListBuilderBase& 
 	// Copy the added options back to the main list
 	//@TODO: Avoid this copy
 	OutAllActions.Append(ContextMenuBuilder);
-}
-
-TSharedRef<SEditableTextBox> SGraphEditorActionMenuFlow::GetFilterTextBox()
-{
-	return GraphActionMenu->GetFilterTextBox();
-}
-
-void SGraphEditorActionMenuFlow::OnActionSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& SelectedAction, ESelectInfo::Type InSelectionType)
-{
-	if (InSelectionType == ESelectInfo::OnMouseClick || InSelectionType == ESelectInfo::OnKeyPress || SelectedAction.Num() == 0)
-	{
-		bool bDoDismissMenus = false;
-
-		if (GraphObj)
-		{
-			for (int32 ActionIndex = 0; ActionIndex < SelectedAction.Num(); ActionIndex++)
-			{
-				TSharedPtr<FEdGraphSchemaAction> CurrentAction = SelectedAction[ActionIndex];
-
-				if (CurrentAction.IsValid())
-				{
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 6
-					CurrentAction->PerformAction(GraphObj, DraggedFromPins, FVector2D(NewNodePosition));
-#else
-					CurrentAction->PerformAction(GraphObj, DraggedFromPins, NewNodePosition);
-#endif
-					bDoDismissMenus = true;
-				}
-			}
-		}
-
-		if (bDoDismissMenus)
-		{
-			FSlateApplication::Get().DismissAllMenus();
-		}
-	}
 }

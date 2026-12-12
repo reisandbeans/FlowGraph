@@ -1,23 +1,29 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/FlowNode.h"
-#include "AddOns/FlowNodeAddOn.h"
 
+#include "AddOns/FlowNodeAddOn.h"
 #include "FlowAsset.h"
 #include "FlowSettings.h"
+#include "Interfaces/FlowExecutionGate.h"
+#include "Interfaces/FlowPreloadableInterface.h"
 #include "Interfaces/FlowNodeWithExternalDataPinSupplierInterface.h"
-#include "Types/FlowDataPinProperties.h"
+#include "Policies/FlowPreloadHelper.h"
+#include "Policies/FlowPreloadPolicy.h"
+#include "Types/FlowAutoDataPinsWorkingData.h"
+#include "Types/FlowDataPinValue.h"
+#include "Types/FlowPinConnectionChange.h"
+#include "Types/FlowPinType.h"
 
 #include "Components/ActorComponent.h"
-#if WITH_EDITOR
-#include "Editor.h"
-#endif
-
 #include "Engine/BlueprintGeneratedClass.h"
 #include "GameFramework/Actor.h"
 #include "Misc/App.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#endif
 
 FFlowPin UFlowNode::DefaultInputPin(TEXT("In"));
 FFlowPin UFlowNode::DefaultOutputPin(TEXT("Out"));
@@ -27,12 +33,7 @@ FString UFlowNode::MissingNotifyTag = TEXT("Missing Notify Tag");
 FString UFlowNode::MissingClass = TEXT("Missing class");
 FString UFlowNode::NoActorsFound = TEXT("No actors found");
 
-UFlowNode::UFlowNode(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, AllowedSignalModes({EFlowSignalMode::Enabled, EFlowSignalMode::Disabled, EFlowSignalMode::PassThrough})
-	, SignalMode(EFlowSignalMode::Enabled)
-	, bPreloaded(false)
-	, ActivationState(EFlowNodeState::NeverActivated)
+UFlowNode::UFlowNode()
 {
 #if WITH_EDITOR
 	Category = TEXT("Uncategorized");
@@ -43,8 +44,66 @@ UFlowNode::UFlowNode(const FObjectInitializer& ObjectInitializer)
 	OutputPins = {DefaultOutputPin};
 }
 
-#if WITH_EDITOR
+bool UFlowNode::IsSupportedInputPinName(const FName& PinName) const
+{
+	const FFlowPin* InputPin = FindInputPinByName(PinName);
 
+	if (AddOns.IsEmpty())
+	{
+		checkf(InputPin, TEXT("Only AddOns should introduce unknown Pins to a FlowNode, so if we have no AddOns, we should have no unknown pins"));
+		return true;
+	}
+
+	return (InputPin != nullptr);
+}
+
+#if WITH_EDITOR
+void UFlowNode::SetupForEditing(UEdGraphNode& EdGraphNode)
+{
+	Super::SetupForEditing(EdGraphNode);
+
+	// Ensure AddOn editor pointers are correct as soon as we're prepared for editing.
+	EnsureAddOnFlowNodePointersForEditor();
+
+	// Initialize the preload helper in editor
+	TryInitializePreloadHelper();
+}
+
+void UFlowNode::EnsureAddOnFlowNodePointersForEditor()
+{
+	ForEachAddOn(
+		[this](UFlowNodeAddOn& AddOn) -> EFlowForEachAddOnFunctionReturnValue
+		{
+			AddOn.SetFlowNodeForEditor(this);
+			return EFlowForEachAddOnFunctionReturnValue::Continue;
+		});
+}
+
+#endif
+
+void UFlowNode::PostLoad()
+{
+	Super::PostLoad();
+
+#if WITH_EDITOR
+	// fix Class Default Object
+	FixNode(nullptr);
+#endif
+
+	if (!HasAnyFlags(RF_ArchetypeObject | RF_ClassDefaultObject))
+	{
+		FixupDataPinTypes();
+	}
+}
+
+void UFlowNode::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	// Node isn't a replicated object, Flow Asset instance sends its replicated properties through FlowNodeReplication
+}
+
+#if WITH_EDITOR
 void UFlowNode::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
@@ -59,33 +118,11 @@ void UFlowNode::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEve
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode, InputPins) || PropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode, OutputPins)
 		|| MemberPropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode, InputPins) || MemberPropertyName == GET_MEMBER_NAME_CHECKED(UFlowNode, OutputPins))
 	{
-		// Potentially need to rebuild the pins from the this node
+		// Potentially need to rebuild the pins from this node
 		OnReconstructionRequested.ExecuteIfBound();
 	}
 }
-
-void UFlowNode::PostLoad()
-{
-	Super::PostLoad();
-
-	// fix Class Default Object
-	FixNode(nullptr);
-}
-
 #endif
-
-bool UFlowNode::IsSupportedInputPinName(const FName& PinName) const
-{
-	const FFlowPin* InputPin = FindFlowPinByName(PinName, InputPins);
-
-	if (AddOns.IsEmpty())
-	{
-		checkf(InputPin, TEXT("Only AddOns should introduce unknown Pins to a FlowNode, so if we have no AddOns, we should have no unknown pins"));
-		return true;
-	}
-
-	return (InputPin != nullptr);
-}
 
 void UFlowNode::AddInputPins(const TArray<FFlowPin>& Pins)
 {
@@ -256,7 +293,7 @@ bool UFlowNode::SupportsContextPins() const
 		return true;
 	}
 
-	if (!GetAutoInputDataPins().IsEmpty() || !GetAutoOutputDataPins().IsEmpty())
+	if (!AutoInputDataPins.IsEmpty() || !AutoOutputDataPins.IsEmpty())
 	{
 		return true;
 	}
@@ -274,15 +311,20 @@ bool UFlowNode::SupportsContextPins() const
 
 TArray<FFlowPin> UFlowNode::GetContextInputs() const
 {
-	TArray<FFlowPin> ContextOutputs = Super::GetContextInputs();
+	TArray<FFlowPin> ContextInputs = Super::GetContextInputs();
 
-	// Add the Auto-Generated DataPins as GetContextInputs
-	for (const FFlowPin& AutoGeneratedDataPin : GetAutoInputDataPins())
+	if (PreloadHelper.IsValid())
 	{
-		ContextOutputs.AddUnique(AutoGeneratedDataPin);
+		PreloadHelper.Get().GetContextInputs(ContextInputs);
 	}
 
-	return ContextOutputs;
+	// Add the Auto-Generated DataPins as GetContextInputs
+	for (const FFlowPin& AutoGeneratedDataPin : AutoInputDataPins)
+	{
+		ContextInputs.AddUnique(AutoGeneratedDataPin);
+	}
+
+	return ContextInputs;
 }
 
 TArray<FFlowPin> UFlowNode::GetContextOutputs() const
@@ -290,9 +332,14 @@ TArray<FFlowPin> UFlowNode::GetContextOutputs() const
 	TArray<FFlowPin> ContextOutputs = Super::GetContextOutputs();
 
 	// Add the Auto-Generated DataPins as ContextOutputs
-	for (const FFlowPin& AutoGeneratedDataPin : GetAutoOutputDataPins())
+	for (const FFlowPin& AutoGeneratedDataPin : AutoOutputDataPins)
 	{
 		ContextOutputs.AddUnique(AutoGeneratedDataPin);
+	}
+
+	if (PreloadHelper.IsValid())
+	{
+		PreloadHelper.Get().GetContextOutputs(ContextOutputs);
 	}
 
 	return ContextOutputs;
@@ -364,136 +411,49 @@ void UFlowNode::RemoveUserOutput(const FName& PinName)
 	}
 }
 
-void UFlowNode::SetPinNameToBoundPropertyNameMap(const TMap<FName, FName>& Map)
+void UFlowNode::GetCatalogPins(TArray<FFlowPin>& OutInputPins, TArray<FFlowPin>& OutOutputPins) const
 {
-	PinNameToBoundPropertyNameMap = Map;
+	OutInputPins = InputPins;
+	OutOutputPins = OutputPins;
 }
 
-void UFlowNode::SetAutoInputDataPins(const TArray<FFlowPin>& AutoInputPins)
+void UFlowNode::SetConnections(const TMap<FName, FConnectedPin>& InConnections)
 {
-	AutoInputDataPins = AutoInputPins;
-}
+	const TMap<FName, FConnectedPin> OldConnections = Connections;
 
-void UFlowNode::SetAutoOutputDataPins(const TArray<FFlowPin>& AutoOutputPins)
-{
-	AutoOutputDataPins = AutoOutputPins;
-}
-
-#endif // WITH_EDITOR
-
-bool UFlowNode::CanSupplyDataPinValues_Implementation() const
-{
-	if (!PinNameToBoundPropertyNameMap.IsEmpty())
+	// Early-out if maps are identical (cheap check first, then deep equality).
+	// Note: TMap equality operator exists for comparable value types; keep explicit check to be safe.
+	if (OldConnections.Num() == InConnections.Num())
 	{
-		return true;
-	}
-
-	return false;
-}
-
-bool UFlowNode::TryGetFlowDataPinSupplierDatasForPinName(
-	const FName& PinName,
-	TArray<FFlowPinValueSupplierData>& InOutPinValueSupplierDatas) const
-{
-	const IFlowDataPinValueSupplierInterface* ThisAsPinValueSupplier = Cast<IFlowDataPinValueSupplierInterface>(this);
-
-	// This function will build the priority-ordered array of data suppliers for a given PinName.
-	// It works in two modes:
-	// - Standard case - Add a connected node as the priority supplier, and this node as the default value supplier
-	// - Exception case - for External data supplied nodes, we recurse (below) to crawl further and add the supplier
-	//   for the external supplier's node.  In practice, this is a node (A) connected to a Start node, which is 
-	//   supplied by its outer SubGraph node, which sources its values from the nodes tha are connected to the external inputs
-	//   that the subgraph node added as inputs for its instanced subgraph).  The external supplier's value has top priority,
-	//   then it falls to the standard case sources (as above).
-
-	// Potentially add this current node as a default value supplier
-	// (this will be pushed down the priority queue as higher priority suppliers are found)
-	if (ThisAsPinValueSupplier && IFlowDataPinValueSupplierInterface::Execute_CanSupplyDataPinValues(this))
-	{
-		FFlowPinValueSupplierData NewPinValueSupplier;
-		NewPinValueSupplier.PinValueSupplier = ThisAsPinValueSupplier;
-		NewPinValueSupplier.SupplierPinName = PinName;
-
-		// Put this node as the backup supplier
-		InOutPinValueSupplierDatas.Insert(NewPinValueSupplier, 0);
-	}
-
-	// If the pin is connected, try to add the connected node as the priority supplier
-	FFlowPinValueSupplierData ConnectedPinValueSupplier;
-	FGuid ConnectedNodeGuid;
-
-	if (FindConnectedNodeForPinFast(PinName, &ConnectedNodeGuid, &ConnectedPinValueSupplier.SupplierPinName))
-	{
-		if (const UFlowAsset* FlowAsset = GetFlowAsset())
+		bool bAllEqual = true;
+		for (const TPair<FName, FConnectedPin>& OldConnection : OldConnections)
 		{
-			const UFlowNode* SupplierFlowNode = FlowAsset->GetNode(ConnectedNodeGuid);
-
-			// If the connected node can supply data pin values, insert it into the top of the priority queue
-			const IFlowDataPinValueSupplierInterface* SupplierFlowNodeAsInterface = Cast<IFlowDataPinValueSupplierInterface>(SupplierFlowNode);
-			if (SupplierFlowNodeAsInterface && IFlowDataPinValueSupplierInterface::Execute_CanSupplyDataPinValues(SupplierFlowNode))
+			const FConnectedPin* Other = InConnections.Find(OldConnection.Key);
+			if (!Other || *Other != OldConnection.Value)
 			{
-				ConnectedPinValueSupplier.PinValueSupplier = SupplierFlowNodeAsInterface;
-
-				InOutPinValueSupplierDatas.Insert(ConnectedPinValueSupplier, 0);
+				bAllEqual = false;
+				break;
 			}
+		}
 
-			// Exception case for nodes with external suppliers, recurse here to crawl further 
-			// to the external supplier's connected pin as our most preferred source (see block comment above).
-			if (const IFlowNodeWithExternalDataPinSupplierInterface* HasExternalPinSupplierInterface = Cast<IFlowNodeWithExternalDataPinSupplierInterface>(SupplierFlowNode))
-			{
-				if (const UFlowNode* ExternalDataPinSupplierFlowNode = Cast<UFlowNode>(HasExternalPinSupplierInterface->GetExternalDataPinSupplier()))
-				{
-					return ExternalDataPinSupplierFlowNode->TryGetFlowDataPinSupplierDatasForPinName(ConnectedPinValueSupplier.SupplierPinName, InOutPinValueSupplierDatas);
-				}
-			}
+		if (bAllEqual)
+		{
+			return;
 		}
 	}
 
-	return !InOutPinValueSupplierDatas.IsEmpty();
-}
+	Connections = InConnections;
 
-bool UFlowNode::TryFindPropertyByPinName(
-	const FName& PinName,
-	const FProperty*& OutFoundProperty,
-	TInstancedStruct<FFlowDataPinProperty>& OutFoundInstancedStruct,
-	EFlowDataPinResolveResult& InOutResult) const
-{
-	const FName* RemappedPinName = PinNameToBoundPropertyNameMap.Find(PinName);
-	if (!RemappedPinName)
+	// Compute per-pin deltas and broadcast to self + addons
+	TArray<FFlowPinConnectionChange> Changes;
+	BuildConnectionChangeList(*GetFlowAsset(), OldConnections, Connections, Changes);
+
+	if (!Changes.IsEmpty())
 	{
-		InOutResult = EFlowDataPinResolveResult::FailedUnknownPin;
-
-		return false;
+		BroadcastEditorPinConnectionsChanged(Changes);
 	}
-
-	if (!TryFindPropertyByRemappedPinName(*RemappedPinName, OutFoundProperty, OutFoundInstancedStruct, InOutResult))
-	{
-		return false;
-	}
-
-	return true;
 }
-
-bool UFlowNode::TryFindPropertyByRemappedPinName(
-	const FName& RemappedPinName,
-	const FProperty*& OutFoundProperty,
-	TInstancedStruct<FFlowDataPinProperty>& OutFoundInstancedStruct,
-	EFlowDataPinResolveResult& InOutResult) const
-{
-	const UClass* ThisClass = GetClass();
-	OutFoundProperty = ThisClass->FindPropertyByName(RemappedPinName);
-
-	if (!OutFoundProperty)
-	{
-		LogError(FString::Printf(TEXT("Could not find property %s, but expected to"), *RemappedPinName.ToString()), EFlowOnScreenMessageType::Temporary);
-
-		InOutResult = EFlowDataPinResolveResult::FailedWithError;
-
-		return false;
-	}
-
-	return true;
-}
+#endif
 
 TSet<UFlowNode*> UFlowNode::GatherConnectedNodes() const
 {
@@ -521,32 +481,108 @@ FName UFlowNode::GetPinConnectedToNode(const FGuid& OtherNodeGuid)
 
 bool UFlowNode::IsInputConnected(const FName& PinName, bool bErrorIfPinNotFound) const
 {
-	if (const FFlowPin* FlowPin = FindFlowPinByName(PinName, InputPins))
+	// TODO (gtaylor) Maybe we make a blueprint accessible version with the FConnectedPin array access
+	constexpr TArray<FConnectedPin>* ConnectedPins = nullptr;
+	return FindInputPinConnections(PinName, bErrorIfPinNotFound, ConnectedPins);
+}
+
+bool UFlowNode::IsOutputConnected(const FName& PinName, bool bErrorIfPinNotFound) const
+{
+	// TODO (gtaylor) Maybe we make a blueprint accessible version with the FConnectedPin array access
+	constexpr TArray<FConnectedPin>* ConnectedPins = nullptr;
+	return FindOutputPinConnections(PinName, bErrorIfPinNotFound, ConnectedPins);
+}
+
+bool UFlowNode::FindFirstInputPinConnection(const FName& PinName, bool bErrorIfPinNotFound, FConnectedPin& FirstConnectedPin) const
+{
+	if (const FFlowPin* FlowPin = FindInputPinByName(PinName))
 	{
-		return IsInputConnected(*FlowPin);
+		return FindFirstInputPinConnection(*FlowPin, FirstConnectedPin);
 	}
 
 	if (bErrorIfPinNotFound)
 	{
-		LogError(FString::Printf(TEXT("Unknown pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
+		LogError(FString::Printf(TEXT("Unknown input pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
 	}
 
 	return false;
 }
 
-bool UFlowNode::IsOutputConnected(const FName& PinName, bool bErrorIfPinNotFound) const
+bool UFlowNode::FindFirstOutputPinConnection(const FName& PinName, bool bErrorIfPinNotFound, FConnectedPin& FirstConnectedPin) const
 {
-	if (const FFlowPin* FlowPin = FindFlowPinByName(PinName, OutputPins))
+	if (const FFlowPin* FlowPin = FindOutputPinByName(PinName))
 	{
-		return IsOutputConnected(*FlowPin);
+		return FindFirstOutputPinConnection(*FlowPin, FirstConnectedPin);
 	}
 
 	if (bErrorIfPinNotFound)
 	{
-		LogError(FString::Printf(TEXT("Unknown pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
+		LogError(FString::Printf(TEXT("Unknown output pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
 	}
 
 	return false;
+}
+
+bool UFlowNode::FindFirstInputPinConnection(const FFlowPin& FlowPin, FConnectedPin& FirstConnectedPin) const
+{
+	// Exec Input pins - not cached
+	// Data Input pins - cached
+	constexpr bool bIsExecCached = false;
+	return FindFirstPinConnection<bIsExecCached>(FlowPin, InputPins, FirstConnectedPin);
+}
+
+bool UFlowNode::FindFirstOutputPinConnection(const FFlowPin& FlowPin, FConnectedPin& FirstConnectedPin) const
+{
+	// Exec Output pins - cached
+	// Data Output pins - not cached
+	constexpr bool bIsExecCached = true;
+	return FindFirstPinConnection<bIsExecCached>(FlowPin, OutputPins, FirstConnectedPin);
+}
+
+bool UFlowNode::FindInputPinConnections(const FName& PinName, bool bErrorIfPinNotFound, TArray<FConnectedPin>* ConnectedPins) const
+{
+	if (const FFlowPin* FlowPin = FindInputPinByName(PinName))
+	{
+		return FindInputPinConnections(*FlowPin, ConnectedPins);
+	}
+
+	if (bErrorIfPinNotFound)
+	{
+		LogError(FString::Printf(TEXT("Unknown input pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
+	}
+
+	return false;
+}
+
+bool UFlowNode::FindOutputPinConnections(const FName& PinName, bool bErrorIfPinNotFound, TArray<FConnectedPin>* ConnectedPins) const
+{
+	if (const FFlowPin* FlowPin = FindOutputPinByName(PinName))
+	{
+		return FindOutputPinConnections(*FlowPin, ConnectedPins);
+	}
+
+	if (bErrorIfPinNotFound)
+	{
+		LogError(FString::Printf(TEXT("Unknown output pin %s"), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
+	}
+
+	return false;
+}
+
+bool UFlowNode::FindInputPinConnections(const FFlowPin& FlowPin, TArray<FConnectedPin>* ConnectedPins) const
+{
+	// Exec Input pins - not cached
+	// Data Input pins - cached
+	constexpr bool bIsExecCached = false;
+	return FindPinConnections<bIsExecCached>(FlowPin, InputPins, ConnectedPins);
+}
+
+bool UFlowNode::FindOutputPinConnections(const FFlowPin& FlowPin, TArray<FConnectedPin>* ConnectedPins) const
+{
+	// Exec Output pins - cached
+	// Data Output pins - not cached
+	constexpr bool bIsExecCached = true;
+	return FindPinConnections<bIsExecCached>(FlowPin, OutputPins, ConnectedPins);
 }
 
 FFlowPin* UFlowNode::FindInputPinByName(const FName& PinName)
@@ -567,184 +603,6 @@ FFlowPin* UFlowNode::FindOutputPinByName(const FName& PinName)
 	}
 
 	return nullptr;
-}
-
-bool UFlowNode::IsInputConnected(const FFlowPin& FlowPin) const
-{
-	if (!InputPins.Contains(FlowPin.PinName))
-	{
-		return false;
-	}
-
-	if (FlowPin.IsDataPin())
-	{
-		return FindConnectedNodeForPinFast(FlowPin.PinName);
-	}
-	else
-	{
-		// We don't cache the input exec pins for fast lookup in Connections, so use the slow path for them:
-
-		return FindConnectedNodeForPinSlow(FlowPin.PinName);
-	}
-}
-
-bool UFlowNode::IsOutputConnected(const FFlowPin& FlowPin) const
-{
-	if (!OutputPins.Contains(FlowPin.PinName))
-	{
-		return false;
-	}
-
-	if (FlowPin.IsExecPin())
-	{
-		return FindConnectedNodeForPinFast(FlowPin.PinName);
-	}
-	else
-	{
-		// We don't cache the input data pins for fast lookup in Connections, so use the slow path for them:
-
-		return FindConnectedNodeForPinSlow(FlowPin.PinName);
-	}
-}
-
-bool UFlowNode::FindConnectedNodeForPinFast(const FName& PinName, FGuid* OutGuid, FName* OutConnectedPinName) const
-{
-	const FConnectedPin* FoundConnectedPin = Connections.Find(PinName);
-	if (FoundConnectedPin)
-	{
-		if (OutGuid)
-		{
-			*OutGuid = FoundConnectedPin->NodeGuid;
-		}
-
-		if (OutConnectedPinName)
-		{
-			*OutConnectedPinName = FoundConnectedPin->PinName;
-		}
-	}
-
-	return FoundConnectedPin != nullptr;
-}
-
-bool UFlowNode::FindConnectedNodeForPinSlow(const FName& PinName, FGuid* OutGuid, FName* OutConnectedPinName) const
-{
-	const UFlowAsset* FlowAsset = GetFlowAsset();
-
-	if (!IsValid(FlowAsset))
-	{
-		return false;
-	}
-
-	for (const TPair<FGuid, UFlowNode*>& Pair : ObjectPtrDecay(FlowAsset->Nodes))
-	{
-		const FGuid& ConnectedFromGuid = Pair.Key;
-		const UFlowNode* ConnectedFromFlowNode = Pair.Value;
-
-		if (!IsValid(ConnectedFromFlowNode))
-		{
-			continue;
-		}
-
-		for (const TPair<FName, FConnectedPin>& Connection : Pair.Value->Connections)
-		{
-			const FConnectedPin& ConnectedPinStruct = Connection.Value;
-
-			if (ConnectedPinStruct.NodeGuid == NodeGuid && ConnectedPinStruct.PinName == PinName)
-			{
-				if (OutGuid)
-				{
-					*OutGuid = ConnectedFromGuid;
-				}
-
-				if (OutConnectedPinName)
-				{
-					*OutConnectedPinName = Connection.Key;
-				}
-
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
-// Must implement TrySupplyDataPinAs... for every EFlowPinType 
-FLOW_ASSERT_ENUM_MAX(EFlowPinType, 16);
-
-FFlowDataPinResult_Bool UFlowNode::TrySupplyDataPinAsBool_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsType<FFlowDataPinResult_Bool, FFlowDataPinOutputProperty_Bool, FBoolProperty>(PinName);
-}
-
-FFlowDataPinResult_Int UFlowNode::TrySupplyDataPinAsInt_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsNumericType<FFlowDataPinResult_Int, FFlowDataPinOutputProperty_Int64, FFlowDataPinOutputProperty_Int32>(PinName);
-}
-
-FFlowDataPinResult_Float UFlowNode::TrySupplyDataPinAsFloat_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsNumericType<FFlowDataPinResult_Float, FFlowDataPinOutputProperty_Double, FFlowDataPinOutputProperty_Float>(PinName);
-}
-
-FFlowDataPinResult_Name UFlowNode::TrySupplyDataPinAsName_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsAnyTextType<FFlowDataPinResult_Name>(PinName);
-}
-
-FFlowDataPinResult_String UFlowNode::TrySupplyDataPinAsString_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsAnyTextType<FFlowDataPinResult_String>(PinName);
-}
-
-FFlowDataPinResult_Text UFlowNode::TrySupplyDataPinAsText_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsAnyTextType<FFlowDataPinResult_Text>(PinName);
-}
-
-FFlowDataPinResult_Enum UFlowNode::TrySupplyDataPinAsEnum_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsEnumType(PinName);
-}
-
-FFlowDataPinResult_Vector UFlowNode::TrySupplyDataPinAsVector_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_Vector, FFlowDataPinOutputProperty_Vector, FVector>(PinName);
-}
-
-FFlowDataPinResult_Rotator UFlowNode::TrySupplyDataPinAsRotator_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_Rotator, FFlowDataPinOutputProperty_Rotator, FRotator>(PinName);
-}
-
-FFlowDataPinResult_Transform UFlowNode::TrySupplyDataPinAsTransform_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_Transform, FFlowDataPinOutputProperty_Transform, FTransform>(PinName);
-}
-
-FFlowDataPinResult_GameplayTag UFlowNode::TrySupplyDataPinAsGameplayTag_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_GameplayTag, FFlowDataPinOutputProperty_GameplayTag, FGameplayTag>(PinName);
-}
-
-FFlowDataPinResult_GameplayTagContainer UFlowNode::TrySupplyDataPinAsGameplayTagContainer_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_GameplayTagContainer, FFlowDataPinOutputProperty_GameplayTagContainer, FGameplayTagContainer>(PinName);
-}
-
-FFlowDataPinResult_InstancedStruct UFlowNode::TrySupplyDataPinAsInstancedStruct_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsStructType<FFlowDataPinResult_InstancedStruct, FFlowDataPinOutputProperty_InstancedStruct, FInstancedStruct>(PinName);
-}
-
-FFlowDataPinResult_Object UFlowNode::TrySupplyDataPinAsObject_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsUObjectType<FFlowDataPinResult_Object, FFlowDataPinOutputProperty_Object, UObject, FObjectProperty, FSoftObjectProperty, FWeakObjectProperty, FLazyObjectProperty>(PinName);
-}
-
-FFlowDataPinResult_Class UFlowNode::TrySupplyDataPinAsClass_Implementation(const FName& PinName) const
-{
-	return TrySupplyDataPinAsUClassType<FFlowDataPinResult_Class, FFlowDataPinOutputProperty_Class, UClass, FClassProperty, FSoftClassProperty>(PinName);
 }
 
 void UFlowNode::RecursiveFindNodesByClass(UFlowNode* Node, const TSubclassOf<UFlowNode> Class, uint8 Depth, TArray<UFlowNode*>& OutNodes)
@@ -770,16 +628,640 @@ void UFlowNode::RecursiveFindNodesByClass(UFlowNode* Node, const TSubclassOf<UFl
 	}
 }
 
-void UFlowNode::TriggerPreload()
+bool UFlowNode::FindConnectedNodeForPinCached(const FName& FlowPinName, FConnectedPin& ConnectedPin) const
 {
-	bPreloaded = true;
-	PreloadContent();
+	// NOTE (gtaylor) The Connections array only caches:
+	// - exec output pins
+	// - data input pins
+	// In both cases, there must be only one connection (due to schema rules in Flow).
+	// For the opposite direction (exec inputs, data outputs) the uncached version must be used.
+	if (const FConnectedPin* FoundConnectedPin = Connections.Find(FlowPinName))
+	{
+		ConnectedPin = *FoundConnectedPin;
+		return true;
+	}
+
+	return false;
 }
 
-void UFlowNode::TriggerFlush()
+bool UFlowNode::FindConnectedNodeForPinUncached(const FName& PinName, TArray<FConnectedPin>* ConnectedPins) const
 {
-	bPreloaded = false;
-	FlushContent();
+	const UFlowAsset* FlowAsset = GetFlowAsset();
+
+	if (!IsValid(FlowAsset))
+	{
+		return false;
+	}
+
+	check(!ConnectedPins || ConnectedPins->IsEmpty());
+
+	for (const TPair<FGuid, UFlowNode*>& Pair : ObjectPtrDecay(FlowAsset->Nodes))
+	{
+		const UFlowNode* ConnectedFromFlowNode = Pair.Value;
+
+		if (!IsValid(ConnectedFromFlowNode))
+		{
+			continue;
+		}
+
+		for (const TPair<FName, FConnectedPin>& Connection : ConnectedFromFlowNode->Connections)
+		{
+			const FConnectedPin& ConnectedPinStruct = Connection.Value;
+
+			if (ConnectedPinStruct.NodeGuid == NodeGuid && ConnectedPinStruct.PinName == PinName)
+			{
+				if (ConnectedPins)
+				{
+					ConnectedPins->Add(ConnectedPinStruct);
+				}
+				else
+				{
+					// Early return if not collecting the ConnectedPins, since only connected true/false matters
+					return true;
+				}
+			}
+		}
+	}
+
+	if (ConnectedPins && !ConnectedPins->IsEmpty())
+	{
+		return true;
+	}
+
+	return false;
+}
+
+template <bool bExecIsCached>
+bool UFlowNode::FindFirstPinConnection(
+	const FFlowPin& FlowPin,
+	const TArray<FFlowPin>& FlowPinArray,
+	FConnectedPin& FirstConnectedPin) const
+{
+	if (!FlowPinArray.Contains(FlowPin.PinName))
+	{
+		return false;
+	}
+
+	const bool bUseCachedPath = (bExecIsCached == FlowPin.IsExecPin());
+	if (bUseCachedPath)
+	{
+		// Cached category: fast lookup (0/1 connection)
+		return FindConnectedNodeForPinCached(FlowPin.PinName, FirstConnectedPin);
+	}
+	else
+	{
+		// NOTE (gtaylor) For optimal perf, you should use the array signature when asking for uncached path
+		// (aka optimal use should use this branch)
+		TArray<FConnectedPin> ConnectedPins;
+		if (FindConnectedNodeForPinUncached(FlowPin.PinName, &ConnectedPins))
+		{
+			check(ConnectedPins.Num() > 0);
+			FirstConnectedPin = ConnectedPins[0];
+			return true;
+		}
+		else
+		{
+			return false;
+		}
+	}
+}
+
+template <bool bExecIsCached>
+bool UFlowNode::FindPinConnections(const FFlowPin& FlowPin, const TArray<FFlowPin>& FlowPinArray, TArray<FConnectedPin>* ConnectedPins) const
+{
+	if (!FlowPinArray.Contains(FlowPin.PinName))
+	{
+		return false;
+	}
+
+	const bool bUseCachedPath = bExecIsCached == FlowPin.IsExecPin();
+	if (bUseCachedPath)
+	{
+		// NOTE (gtaylor) For optimal perf, you should use the non-array signature when asking for cached path
+		// (aka optimal use should use this branch)
+		FConnectedPin ConnectedPin;
+		const bool bFoundPin = FindConnectedNodeForPinCached(FlowPin.PinName, ConnectedPin);
+		if (bFoundPin && ConnectedPins)
+		{
+			ConnectedPins->Add(ConnectedPin);
+		}
+
+		return bFoundPin;
+	}
+	else
+	{
+		// We don't cache the output data pins for fast lookup in Connections, so use the slow path for them:
+
+		return FindConnectedNodeForPinUncached(FlowPin.PinName, ConnectedPins);
+	}
+}
+
+TArray<FConnectedPin> UFlowNode::GetKnownConnectionsToPin(const FConnectedPin& Pin) const
+{
+	TArray<FConnectedPin> ConnectedPins;
+
+	if (Pin.NodeGuid == NodeGuid)
+	{
+		const FConnectedPin& Connection = Connections.FindRef(Pin.PinName);
+		if (Connection.NodeGuid.IsValid())
+		{
+			ConnectedPins.Add(Connection);
+		}
+	}
+	else
+	{
+		for (const TPair<FName, FConnectedPin>& Connection : Connections)
+		{
+			if (Connection.Value.NodeGuid == Pin.NodeGuid && Connection.Value.PinName == Pin.PinName)
+			{
+				ConnectedPins.Emplace(NodeGuid, Connection.Key);
+			}
+		}
+	}
+	
+	return ConnectedPins;
+}
+
+#if WITH_EDITOR
+void UFlowNode::BuildConnectionChangeList(
+	const UFlowAsset& FlowAsset,
+	const TMap<FName, FConnectedPin>& OldConnections,
+	const TMap<FName, FConnectedPin>& NewConnections,
+	TArray<FFlowPinConnectionChange>& OutChanges)
+{
+	OutChanges.Reset();
+
+	// Gather union of keys
+	TSet<FName> Keys;
+	Keys.Reserve(OldConnections.Num() + NewConnections.Num());
+
+	for (const TPair<FName, FConnectedPin>& KVP : OldConnections)
+	{
+		Keys.Add(KVP.Key);
+	}
+
+	for (const TPair<FName, FConnectedPin>& KVP : NewConnections)
+	{
+		Keys.Add(KVP.Key);
+	}
+
+	for (const FName& PinName : Keys)
+	{
+		const FConnectedPin* OldConnectedPin = OldConnections.Find(PinName);
+		const FConnectedPin* NewConnectedPin = NewConnections.Find(PinName);
+
+		const bool bHadOld = (OldConnectedPin != nullptr);
+		const bool bHasNew = (NewConnectedPin != nullptr);
+
+		// If present in both and equal => no change
+		if (bHadOld && bHasNew && (*OldConnectedPin == *NewConnectedPin))
+		{
+			continue;
+		}
+
+		UFlowNode* OldConnectedNode = nullptr;
+		FName OldConnectedPinName;
+		if (bHadOld)
+		{
+			OldConnectedNode = FlowAsset.GetNode(OldConnectedPin->NodeGuid);
+			OldConnectedPinName = OldConnectedPin->PinName;
+		}
+
+		UFlowNode* NewConnectedNode = nullptr;
+		FName NewConnectedPinName;
+		if (bHasNew)
+		{
+			NewConnectedNode = FlowAsset.GetNode(NewConnectedPin->NodeGuid);
+			NewConnectedPinName = NewConnectedPin->PinName;
+		}
+
+		FFlowPinConnectionChange Change =
+			FFlowPinConnectionChange(
+				PinName,
+				OldConnectedNode,
+				OldConnectedPinName,
+				NewConnectedNode,
+				NewConnectedPinName);
+
+		OutChanges.Add(MoveTemp(Change));
+	}
+}
+
+void UFlowNode::BroadcastEditorPinConnectionsChanged(const TArray<FFlowPinConnectionChange>& Changes)
+{
+	OnEditorPinConnectionsChanged(Changes);
+
+	ForEachAddOn([&Changes](UFlowNodeAddOn& AddOn) -> EFlowForEachAddOnFunctionReturnValue
+		{
+			AddOn.OnEditorPinConnectionsChanged(Changes);
+
+			return EFlowForEachAddOnFunctionReturnValue::Continue;
+		});
+}
+
+bool UFlowNode::TryUpdateAutoDataPins()
+{
+	FFlowAutoDataPinsWorkingData WorkingData(AutoInputDataPins, AutoOutputDataPins);
+
+	FFlowDataPinValueOwnerCollection ValueOwnerCollection;
+	GatherDataPinValueOwnerCollection(ValueOwnerCollection);
+
+	for (FFlowDataPinValueOwner& ValueOwner : ValueOwnerCollection.GetValueOwners())
+	{
+		check(ValueOwner.IsValid());
+		ValueOwner.OwnerInterface->AutoGenerateDataPins(ValueOwner, WorkingData);
+	}
+
+	FFlowAutoDataPinsWorkingData::FBuildResult BuildResult;
+	WorkingData.Build(*this, BuildResult);
+
+	const bool bAutoInputDataPinsChanged = !FFlowAutoDataPinsWorkingData::CheckIfProposedPinsMatchPreviousPins(AutoInputDataPins, BuildResult.AutoInputPins);
+	const bool bAutoOutputDataPinsChanged = !FFlowAutoDataPinsWorkingData::CheckIfProposedPinsMatchPreviousPins(AutoOutputDataPins, BuildResult.AutoOutputPins);
+
+	// Compare runtime map vs proposed editor map
+	bool bPropertySourceMapChanged = false;
+	if (MapDataPinNameToPropertySource.Num() != BuildResult.MapDataPinNameToPropertySource.Num())
+	{
+		bPropertySourceMapChanged = true;
+	}
+	else
+	{
+		for (const TPair<FName, FFlowPinPropertySource>& KVP : MapDataPinNameToPropertySource)
+		{
+			const FFlowPinPropertySource* Proposed = BuildResult.MapDataPinNameToPropertySource.Find(KVP.Key);
+			if (!Proposed || Proposed->PropertyName != KVP.Value.PropertyName || Proposed->ValueOwnerIndex != KVP.Value.ValueOwnerIndex)
+			{
+				bPropertySourceMapChanged = true;
+				break;
+			}
+		}
+	}
+
+	bool bAnyWrapperChanged = false;
+	for (const FFlowAutoDataPinsWorkingData::FDeferredValuePinNamePatch& Patch : BuildResult.DeferredValuePatches)
+	{
+		if (Patch.DataPinValue && Patch.DataPinValue->PropertyPinName != Patch.NewPinName)
+		{
+			bAnyWrapperChanged = true;
+			break;
+		}
+	}
+
+	const bool bAnyChange = bAutoInputDataPinsChanged || bAutoOutputDataPinsChanged || bPropertySourceMapChanged || bAnyWrapperChanged;
+	if (!bAnyChange)
+	{
+		return false;
+	}
+
+	// Only Modify() if the regenerated pins are significantly different
+	SetFlags(RF_Transactional);
+	Modify();
+
+	if (bAutoInputDataPinsChanged)
+	{
+		AutoInputDataPins = MoveTemp(BuildResult.AutoInputPins);
+	}
+
+	if (bAutoOutputDataPinsChanged)
+	{
+		AutoOutputDataPins = MoveTemp(BuildResult.AutoOutputPins);
+	}
+
+	if (bPropertySourceMapChanged)
+	{
+		MapDataPinNameToPropertySource.Reset();
+		MapDataPinNameToPropertySource.Reserve(BuildResult.MapDataPinNameToPropertySource.Num());
+
+		for (const TPair<FName, FFlowPinPropertySource>& KVP : BuildResult.MapDataPinNameToPropertySource)
+		{
+			MapDataPinNameToPropertySource.Add(KVP.Key, KVP.Value);
+		}
+	}
+
+	for (const FFlowAutoDataPinsWorkingData::FDeferredValuePinNamePatch& Patch : BuildResult.DeferredValuePatches)
+	{
+		if (Patch.DataPinValue)
+		{
+			Patch.DataPinValue->PropertyPinName = Patch.NewPinName;
+		}
+	}
+
+	return true;
+}
+#endif
+
+FFlowDataPinResult UFlowNode::TrySupplyDataPin(const FName PinName) const
+{
+	const FFlowPin* FlowPin = FindOutputPinByName(PinName);
+	if (!FlowPin)
+	{
+		// Also look in the Input Pins (for supplying default values for unconnected pins)
+		FlowPin = FindInputPinByName(PinName);
+		if (!FlowPin)
+		{
+			return FFlowDataPinResult(EFlowDataPinResolveResult::FailedUnknownPin);
+		}
+	}
+
+	const FFlowPinType* DataPinType = FlowPin->ResolveFlowPinType();
+	if (!DataPinType)
+	{
+		return FFlowDataPinResult(EFlowDataPinResolveResult::FailedMismatchedType);
+	}
+
+	FFlowDataPinResult SuppliedResult;
+	if (TryGatherPropertyOwnersAndPopulateResult(PinName, *DataPinType, *FlowPin, SuppliedResult))
+	{
+		return SuppliedResult;
+	}
+
+	return FFlowDataPinResult(EFlowDataPinResolveResult::FailedUnknownPin);
+}
+
+void UFlowNode::TryAddSupplierDataToArray(const FFlowPinValueSupplierData& InOutSupplierData, TFlowPinValueSupplierDataArray& InOutPinValueSupplierDatas)
+{
+	// If the connected node can supply data pin values, insert it into the top of the priority queue
+	const UFlowNode* SupplierFlowNode = CastChecked<UFlowNode>(InOutSupplierData.PinValueSupplier);
+	if (InOutSupplierData.PinValueSupplier && SupplierFlowNode->CanSupplyDataPinValues())
+	{
+		InOutPinValueSupplierDatas.Add(InOutSupplierData);
+	}
+
+	// Exception case for nodes with external suppliers, recurse here to crawl further
+	// to the external supplier's connected pin as our most preferred source (see block comment above).
+	if (const IFlowNodeWithExternalDataPinSupplierInterface* HasExternalPinSupplierInterface = Cast<IFlowNodeWithExternalDataPinSupplierInterface>(SupplierFlowNode))
+	{
+		if (const UFlowNode* ExternalDataPinSupplierFlowNode = Cast<UFlowNode>(HasExternalPinSupplierInterface->GetExternalDataPinSupplier()))
+		{
+			ExternalDataPinSupplierFlowNode->TryGetFlowDataPinSupplierDatasForPinName(InOutSupplierData.SupplierPinName, InOutPinValueSupplierDatas);
+		}
+	}
+}
+
+void UFlowNode::GatherDataPinValueOwnerCollection(FFlowDataPinValueOwnerCollection& ValueOwnerCollection) const
+{
+	// When called in the editor, 'this' may mutate to disambiguate generated data pins
+	UFlowNode* MutableThis = const_cast<UFlowNode*>(this);
+	ValueOwnerCollection.AddValueOwner(*MutableThis);
+
+	// Give all the AddOns a chance to supply data pins as well
+	(void) ForEachAddOn(
+		[&ValueOwnerCollection](UFlowNodeAddOn& AddOn)
+		{
+			ValueOwnerCollection.AddValueOwner(AddOn);
+
+			return EFlowForEachAddOnFunctionReturnValue::Continue;
+		});
+}
+
+bool UFlowNode::TryGatherPropertyOwnersAndPopulateResult(
+	const FName& PinName,
+	const FFlowPinType& DataPinType,
+	const FFlowPin& FlowPin,
+	FFlowDataPinResult& OutSuppliedResult) const
+{
+	// Gather all potential UObject instances that might own properties
+	// mapped to data pins on this node (usually the node itself + any referenced objects)
+	FFlowDataPinValueOwnerCollection ValueOwnerCollection;
+	GatherDataPinValueOwnerCollection(ValueOwnerCollection);
+
+	// Early out if we have no possible owners at all
+	if (ValueOwnerCollection.IsEmpty())
+	{
+		LogError(FString::Printf(TEXT("No property owners available for data pin '%s' on node %s"),
+			*PinName.ToString(), *GetName()), EFlowOnScreenMessageType::Temporary);
+
+		return false;
+	}
+
+	const FFlowDataPinValueOwner* ValueOwner;
+	FName PropertyNameToLookup;
+	const TArray<FFlowDataPinValueOwner>& ValueOwners = ValueOwnerCollection.GetValueOwners();
+
+	// Look up explicit mapping (used for non-default owners or disambiguated pins)
+	if (const FFlowPinPropertySource* FlowPropertySource = MapDataPinNameToPropertySource.Find(PinName))
+	{
+		const int32 OwnerIndex = FlowPropertySource->ValueOwnerIndex;
+
+		if (ValueOwners.IsValidIndex(OwnerIndex))
+		{
+			ValueOwner = &ValueOwners[OwnerIndex];
+			PropertyNameToLookup = FlowPropertySource->PropertyName;
+		}
+		else
+		{
+			// Critical: mapped index is out of bounds → configuration or generation bug
+			LogError(FString::Printf(TEXT("Invalid property owner index %d for pin '%s' on node %s (max %d owners)"),
+				OwnerIndex, *PinName.ToString(), *GetName(), ValueOwners.Num() - 1),
+				EFlowOnScreenMessageType::Temporary);
+
+			return false;
+		}
+	}
+	else
+	{
+		check(!ValueOwners.IsEmpty());
+
+		// Fallback for unmapped pins → assume default owner (index 0) + pin name == property name
+		ValueOwner = &ValueOwners[0];
+		check(ValueOwner->IsDefaultValueOwner());
+
+		PropertyNameToLookup = PinName;
+	}
+
+	if (!ValueOwner)
+	{
+		LogError(FString::Printf(TEXT("Failed to resolve property owner for data pin '%s' on node %s"),
+			*PinName.ToString(), *GetName()), EFlowOnScreenMessageType::Temporary);
+
+		return false;
+	}
+
+	// Populate the value for the pin on its owner object
+	const UObject* ValueOwnerAsObject = Cast<UObject>(ValueOwner->OwnerInterface);
+	const UFlowNode& FlowNodeThis = *this;
+	if (DataPinType.PopulateResult(*ValueOwnerAsObject, FlowNodeThis, PropertyNameToLookup, OutSuppliedResult))
+	{
+		return true;
+	}
+
+	return false;
+}
+
+bool UFlowNode::TryGetFlowDataPinSupplierDatasForPinName(const FName& PinName, TFlowPinValueSupplierDataArray& InOutPinValueSupplierDatas) const
+{
+	const IFlowDataPinValueSupplierInterface* ThisAsPinValueSupplier = Cast<IFlowDataPinValueSupplierInterface>(this);
+
+	// This function will build the inverse-priority-ordered array of data suppliers for a given PinName.
+	// It works in two modes:
+	// - Standard case - Add a connected node as the priority supplier, and this node as the default value supplier
+	// - Exception case - for External data supplied nodes, we recurse (below) to crawl further and add the supplier
+	//   for the external supplier's node.  In practice, this is a node (A) connected to a Start node, which is
+	//   supplied by its outer SubGraph node, which sources its values from the nodes that are connected to the external inputs
+	//   that the subgraph node added as inputs for its instanced subgraph).  The external supplier's value has top priority,
+	//   then it falls to the standard case sources (as above).
+
+	// Potentially add this current node as a default value supplier
+	// (this will be pushed down the priority queue as higher priority suppliers are found)
+	FFlowPinValueSupplierData NewPinValueSupplier;
+	NewPinValueSupplier.PinValueSupplier = ThisAsPinValueSupplier;
+	NewPinValueSupplier.SupplierPinName = PinName;
+	TryAddSupplierDataToArray(NewPinValueSupplier, InOutPinValueSupplierDatas);
+
+	// If the pin is connected, try to add the connected node as the priority supplier
+	FConnectedPin ConnectedPin;
+
+	if (FindConnectedNodeForPinCached(PinName, ConnectedPin))
+	{
+		const FGuid& ConnectedNodeGuid = ConnectedPin.NodeGuid;
+
+		FFlowPinValueSupplierData ConnectedPinValueSupplier;
+		ConnectedPinValueSupplier.SupplierPinName = ConnectedPin.PinName;
+
+		if (const UFlowAsset* FlowAsset = GetFlowAsset())
+		{
+			const UFlowNode* SupplierFlowNode = FlowAsset->GetNode(ConnectedNodeGuid);
+
+			if (IsValid(SupplierFlowNode))
+			{
+				ConnectedPinValueSupplier.PinValueSupplier = Cast<IFlowDataPinValueSupplierInterface>(SupplierFlowNode);
+
+				TryAddSupplierDataToArray(ConnectedPinValueSupplier, InOutPinValueSupplierDatas);
+			}
+		}
+	}
+
+	return !InOutPinValueSupplierDatas.IsEmpty();
+}
+
+// #FlowDataPinLegacy
+void UFlowNode::FixupDataPinTypes()
+{
+	FixupDataPinTypesForArray(InputPins);
+	FixupDataPinTypesForArray(OutputPins);
+#if WITH_EDITOR
+	FixupDataPinTypesForArray(AutoInputDataPins);
+	FixupDataPinTypesForArray(AutoOutputDataPins);
+#endif
+}
+
+void UFlowNode::FixupDataPinTypesForArray(TArray<FFlowPin>& MutableDataPinArray)
+{
+	for (FFlowPin& MutableFlowPin : MutableDataPinArray)
+	{
+		FixupDataPinTypesForPin(MutableFlowPin);
+	}
+}
+
+void UFlowNode::FixupDataPinTypesForPin(FFlowPin& MutableDataPin)
+{
+	const FFlowPinTypeName NewPinTypeName = FFlowPin::GetPinTypeNameForLegacyPinType(MutableDataPin.PinType);
+
+	if (!NewPinTypeName.IsNone())
+	{
+		MutableDataPin.SetPinTypeName(NewPinTypeName);
+	}
+
+	if (MutableDataPin.GetPinTypeName().IsNone())
+	{
+		// Ensure we have a pin type even if the enum was invalid before
+		MutableDataPin.SetPinTypeName(FFlowPinType_Exec::GetPinTypeNameStatic());
+	}
+
+	MutableDataPin.PinType = EFlowPinType::Invalid;
+}
+// --
+
+#if WITH_EDITOR
+EDataValidationResult UFlowNode::ValidateNode()
+{
+	EDataValidationResult ValidationResult = Super::ValidateNode();
+
+	// Validate that output and input pins have unique names
+	TSet<FName> UniquePinNames;
+	ValidateFlowPinArrayIsUnique(InputPins, UniquePinNames, ValidationResult);
+	ValidateFlowPinArrayIsUnique(OutputPins, UniquePinNames, ValidationResult);
+
+	return ValidationResult;
+}
+
+void UFlowNode::ValidateFlowPinArrayIsUnique(const TArray<FFlowPin>& FlowPins, TSet<FName>& InOutUniquePinNames, EDataValidationResult& InOutResult)
+{
+	for (const FFlowPin& FlowPin : FlowPins)
+	{
+		const FName& ThisPinName = FlowPin.PinName;
+		if (InOutUniquePinNames.Contains(ThisPinName))
+		{
+			ValidationLog.Warning<UFlowNode>(
+				*FString::Printf(
+					TEXT("All pin names on a flow node must be unique, pin name %s is duplicated"),
+					*ThisPinName.ToString()),
+				this);
+
+			InOutResult = EDataValidationResult::Invalid;
+		}
+		else
+		{
+			InOutUniquePinNames.Add(FlowPin.PinName);
+		}
+	}
+}
+#endif
+
+void UFlowNode::InitializeInstance()
+{
+	Super::InitializeInstance();
+
+	TryInitializePreloadHelper();
+}
+
+void UFlowNode::DeinitializeInstance()
+{
+	DeinitializePreloadHelper();
+
+	Super::DeinitializeInstance();
+}
+
+void UFlowNode::OnActivate()
+{
+	Super::OnActivate();
+
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		Helper->OnNodeActivate(*this);
+	}
+}
+
+void UFlowNode::Cleanup()
+{
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		Helper->OnNodeCleanup(*this);
+	}
+
+	Super::Cleanup();
+}
+
+void UFlowNode::ExecuteInput(const FName& PinName)
+{
+	// Often ExecuteInput is replaced rather than extended in subclasses.
+	// So any subclasses that implement the preload interface will want to call this function 
+	// in their ExecuteInput() override.
+	if (DispatchExecuteInputToPreloadHelper(PinName))
+	{
+		return;
+	}
+
+	Super::ExecuteInput(PinName);
+}
+
+void UFlowNode::SetActivationState(const EFlowNodeState NewActivationState)
+{
+	if (ActivationState != NewActivationState)
+	{
+		ActivationState = NewActivationState;
+		MarkReplicatedPropertiesDirty();
+	}
 }
 
 void UFlowNode::TriggerInput(const FName& PinName, const EFlowPinActivationType ActivationType /*= Default*/)
@@ -799,17 +1281,20 @@ void UFlowNode::TriggerInput(const FName& PinName, const EFlowPinActivationType 
 				OnActivate();
 			}
 
-			ActivationState = EFlowNodeState::Active;
+			SetActivationState(EFlowNodeState::Active);
 		}
 
 #if !UE_BUILD_SHIPPING
 		// record for debugging
-		TArray<FPinRecord>& Records = InputRecords.FindOrAdd(PinName);
-		Records.Add(FPinRecord(FApp::GetCurrentTime(), ActivationType));
+		FPinRecordBuffer& Records = InputRecords.FindOrAdd(PinName);
+		Records.Add(PinName, FPinRecord(FApp::GetCurrentTime(), ActivationType));
 
-		if (const UFlowAsset* FlowAssetTemplate = GetFlowAsset()->GetTemplateAsset())
+		// Halt here if a breakpoint covers this pin.
+		// In the case of an Abort while breaking we'll early-out of this function.
+		// We may eventually want to surface an Abort out of this function and early-out of callers as well.
+		if (FFlowExecutionGate::BreakIfRequested({this, PinName, EFlowBreakSite::InputTriggered}) == EFlowBreakAction::Abort)
 		{
-			(void)FlowAssetTemplate->OnPinTriggered.ExecuteIfBound(NodeGuid, PinName);
+			return;
 		}
 #endif
 	}
@@ -827,13 +1312,13 @@ void UFlowNode::TriggerInput(const FName& PinName, const EFlowPinActivationType 
 			ExecuteInputForSelfAndAddOns(PinName);
 			break;
 		case EFlowSignalMode::Disabled:
-			if (UFlowSettings::Get()->bLogOnSignalDisabled)
+			if (GetDefault<UFlowSettings>()->bLogOnSignalDisabled)
 			{
 				LogNote(FString::Printf(TEXT("Node disabled while triggering input %s"), *PinName.ToString()));
 			}
 			break;
 		case EFlowSignalMode::PassThrough:
-			if (UFlowSettings::Get()->bLogOnSignalPassthrough)
+			if (GetDefault<UFlowSettings>()->bLogOnSignalPassthrough)
 			{
 				LogNote(FString::Printf(TEXT("Signal pass-through on triggering input %s"), *PinName.ToString()));
 			}
@@ -841,6 +1326,29 @@ void UFlowNode::TriggerInput(const FName& PinName, const EFlowPinActivationType 
 			break;
 		default: ;
 	}
+}
+
+void UFlowNode::Deactivate()
+{
+	if (SignalMode == EFlowSignalMode::PassThrough)
+	{
+		// there is nothing to deactivate, node was never active
+		return;
+	}
+
+	const UFlowAsset* FlowAsset = GetFlowAsset();
+	ensureMsgf(IsValid(FlowAsset), TEXT("Flow Node is orphaned and could not retrieve its Flow Asset"));
+
+	if (IsValid(FlowAsset) && FlowAsset->FinishPolicy == EFlowFinishPolicy::Abort)
+	{
+		SetActivationState(EFlowNodeState::Aborted);
+	}
+	else
+	{
+		SetActivationState(EFlowNodeState::Completed);
+	}
+
+	Cleanup();
 }
 
 void UFlowNode::TriggerFirstOutput(const bool bFinish)
@@ -853,10 +1361,10 @@ void UFlowNode::TriggerFirstOutput(const bool bFinish)
 
 void UFlowNode::TriggerOutput(const FName PinName, const bool bFinish /*= false*/, const EFlowPinActivationType ActivationType /*= Default*/)
 {
-	if (ActivationState == EFlowNodeState::Completed || ActivationState == EFlowNodeState::Aborted)
+	if (HasFinished())
 	{
 		// do not trigger output if node is already finished or aborted
-		LogError(TEXT("Trying to TriggerOutput after finished or aborted"));
+		LogError(TEXT("Trying to TriggerOutput after finished or aborted"), EFlowOnScreenMessageType::Disabled);
 		return;
 	}
 
@@ -870,12 +1378,16 @@ void UFlowNode::TriggerOutput(const FName PinName, const bool bFinish /*= false*
 	if (OutputPins.Contains(PinName))
 	{
 		// record for debugging, even if nothing is connected to this pin
-		TArray<FPinRecord>& Records = OutputRecords.FindOrAdd(PinName);
-		Records.Add(FPinRecord(FApp::GetCurrentTime(), ActivationType));
+		FPinRecordBuffer& Records = OutputRecords.FindOrAdd(PinName);
+		Records.Add(PinName, FPinRecord(FApp::GetCurrentTime(), ActivationType));
 
-		if (const UFlowAsset* FlowAssetTemplate = GetFlowAsset()->GetTemplateAsset())
+		// Halt here if a breakpoint covers this pin.
+		// In the case of an Abort while breaking we'll early-out of this function.
+		// We may eventually want to surface an Abort out of this function and early-out of callers as well.
+		// Note that Finish() has already run for a bFinish trigger, so the node is no longer active.
+		if (FFlowExecutionGate::BreakIfRequested({this, PinName, EFlowBreakSite::OutputTriggered}) == EFlowBreakAction::Abort)
 		{
-			FlowAssetTemplate->OnPinTriggered.ExecuteIfBound(NodeGuid, PinName);
+			return;
 		}
 	}
 	else
@@ -888,7 +1400,7 @@ void UFlowNode::TriggerOutput(const FName PinName, const bool bFinish /*= false*
 	if (OutputPins.Contains(PinName) && Connections.Contains(PinName))
 	{
 		const FConnectedPin FlowPin = GetConnection(PinName);
-		GetFlowAsset()->TriggerInput(FlowPin.NodeGuid, FlowPin.PinName);
+		GetFlowAsset()->TriggerInput(FlowPin.NodeGuid, FlowPin.PinName, FConnectedPin(GetGuid(), PinName));
 	}
 }
 
@@ -898,34 +1410,125 @@ void UFlowNode::Finish()
 	GetFlowAsset()->FinishNode(this);
 }
 
-void UFlowNode::Deactivate()
-{
-	if (SignalMode == EFlowSignalMode::PassThrough)
-	{
-		// there is nothing to deactivate, node was never active
-		return;
-	}
-
-	if (GetFlowAsset()->FinishPolicy == EFlowFinishPolicy::Abort)
-	{
-		ActivationState = EFlowNodeState::Aborted;
-	}
-	else
-	{
-		ActivationState = EFlowNodeState::Completed;
-	}
-
-	Cleanup();
-}
-
 void UFlowNode::ResetRecords()
 {
-	ActivationState = EFlowNodeState::NeverActivated;
+	SetActivationState(EFlowNodeState::NeverActivated);
 
 #if !UE_BUILD_SHIPPING
 	InputRecords.Empty();
 	OutputRecords.Empty();
 #endif
+}
+
+void UFlowNode::TriggerPreload()
+{
+	if (!IsContentPreloaded())
+	{
+		if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+		{
+			Helper->TriggerPreload(*this);
+		}
+	}
+}
+
+void UFlowNode::TriggerFlush()
+{
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		Helper->TriggerFlush(*this);
+	}
+}
+
+bool UFlowNode::IsContentPreloaded() const
+{
+	if (const FFlowPreloadHelper* Helper = PreloadHelper.GetPtr())
+	{
+		return Helper->IsContentPreloaded();
+	}
+
+	return false;
+}
+
+void UFlowNode::NotifyPreloadComplete()
+{
+	FLOW_ASSERT_ENUM_MAX(EFlowPreloadResult, 2);
+
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		if (Helper->OnPreloadComplete(*this) == EFlowPreloadResult::Completed)
+		{
+			TriggerOutput(FFlowPreloadHelper::OUTPIN_Preloaded.PinName, false);
+		}
+	}
+}
+
+bool UFlowNode::TryInitializePreloadHelper()
+{
+	// Allocate a helper if the node itself or any of its addons implements IFlowPreloadableInterface.
+	bool bIsPreloadable = IFlowPreloadableInterface::ImplementsInterfaceSafe(this);
+
+	if (!bIsPreloadable)
+	{
+		ForEachAddOnForClass<UFlowPreloadableInterface>([&bIsPreloadable](UFlowNodeAddOn& /*AddOn*/)
+		{
+			bIsPreloadable = true;
+			return EFlowForEachAddOnFunctionReturnValue::BreakWithSuccess;
+		});
+	}
+
+	if (!bIsPreloadable)
+	{
+		return false;
+	}
+
+	UFlowAsset* FlowAsset = GetFlowAsset();
+	if (!IsValid(FlowAsset))
+	{
+		LogError(TEXT("IFlowPreloadableInterface node has no valid FlowAsset during InitializeInstance — PreloadHelper will not be created."));
+		return false;
+	}
+
+	FlowAsset->EnsurePreloadPolicyInitialized();
+	const FFlowPreloadPolicy& PreloadPolicy = FlowAsset->GetPreloadPolicy();
+
+	const UScriptStruct* HelperType = PreloadPolicy.GetPreloadHelperStructType(*this);
+	if (!IsValid(HelperType))
+	{
+		LogError(TEXT("FFlowPreloadPolicy::GetPreloadHelperStructType returned null — PreloadHelper will not be created."));
+		return false;
+	}
+
+	PreloadHelper.InitializeAsScriptStruct(HelperType);
+
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		Helper->OnNodeInitializeInstance(*this);
+		return true;
+	}
+
+	return false;
+}
+
+void UFlowNode::DeinitializePreloadHelper()
+{
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		Helper->OnNodeDeinitializeInstance(*this);
+	}
+
+	PreloadHelper.Reset();
+}
+
+bool UFlowNode::DispatchExecuteInputToPreloadHelper(const FName& PinName)
+{
+	FLOW_ASSERT_ENUM_MAX(EFlowPreloadInputResult, 2);
+
+	if (FFlowPreloadHelper* Helper = PreloadHelper.GetMutablePtr())
+	{
+		return Helper->OnNodeExecuteInput(*this, PinName) == EFlowPreloadInputResult::Handled;
+	}
+
+	return false;
 }
 
 void UFlowNode::SaveInstance(FFlowNodeSaveData& NodeRecord)
@@ -948,6 +1551,9 @@ void UFlowNode::LoadInstance(const FFlowNodeSaveData& NodeRecord)
 	{
 		FlowAsset->OnActivationStateLoaded(this);
 	}
+
+	// ActivationState was restored by serialization, bypassing SetActivationState
+	MarkReplicatedPropertiesDirty();
 
 	switch (SignalMode)
 	{
@@ -991,55 +1597,9 @@ void UFlowNode::OnPassThrough_Implementation()
 	Finish();
 }
 
-#if WITH_EDITOR
-TMap<uint8, FPinRecord> UFlowNode::GetWireRecords() const
+bool UFlowNode::ShouldSave_Implementation()
 {
-	TMap<uint8, FPinRecord> Result;
-	for (const TPair<FName, TArray<FPinRecord>>& Record : OutputRecords)
-	{
-		Result.Emplace(OutputPins.IndexOfByKey(Record.Key), Record.Value.Last());
-	}
-	return Result;
-}
-
-TArray<FPinRecord> UFlowNode::GetPinRecords(const FName& PinName, const EEdGraphPinDirection PinDirection) const
-{
-	switch (PinDirection)
-	{
-		case EGPD_Input:
-			return InputRecords.FindRef(PinName);
-		case EGPD_Output:
-			return OutputRecords.FindRef(PinName);
-		default:
-			return TArray<FPinRecord>();
-	}
-}
-
-#endif
-
-FString UFlowNode::GetIdentityTagDescription(const FGameplayTag& Tag)
-{
-	return Tag.IsValid() ? Tag.ToString() : MissingIdentityTag;
-}
-
-FString UFlowNode::GetIdentityTagsDescription(const FGameplayTagContainer& Tags)
-{
-	return Tags.IsEmpty() ? MissingIdentityTag : FString::JoinBy(Tags, LINE_TERMINATOR, [](const FGameplayTag& Tag) { return Tag.ToString(); });
-}
-
-FString UFlowNode::GetNotifyTagsDescription(const FGameplayTagContainer& Tags)
-{
-	return Tags.IsEmpty() ? MissingNotifyTag : FString::JoinBy(Tags, LINE_TERMINATOR, [](const FGameplayTag& Tag) { return Tag.ToString(); });
-}
-
-FString UFlowNode::GetClassDescription(const TSubclassOf<UObject> Class)
-{
-	return Class ? Class->GetName() : MissingClass;
-}
-
-FString UFlowNode::GetProgressAsString(const float Value)
-{
-	return FString::Printf(TEXT("%.*f"), 2, Value);
+	return GetActivationState() == EFlowNodeState::Active;
 }
 
 #if WITH_EDITOR
@@ -1052,6 +1612,40 @@ UFlowNode* UFlowNode::GetInspectedInstance() const
 
 	return nullptr;
 }
+
+TMap<uint8, FPinRecord> UFlowNode::GetWireRecords() const
+{
+	TMap<uint8, FPinRecord> Result;
+	for (const TPair<FName, FPinRecordBuffer>& Record : OutputRecords)
+	{
+		Result.Emplace(OutputPins.IndexOfByKey(Record.Key), Record.Value.Last());
+	}
+	return Result;
+}
+
+TArray<FPinRecord> UFlowNode::GetPinRecords(const FName& PinName, const EEdGraphPinDirection PinDirection, int32& OutTotalPinRecords) const
+{
+	switch (PinDirection)
+	{
+		case EGPD_Input:
+		{
+			const FPinRecordBuffer& Buffer = InputRecords.FindRef(PinName);
+			OutTotalPinRecords = Buffer.TotalPinRecords;
+			return Buffer.GetArray();
+		}
+		case EGPD_Output:
+		{
+			const FPinRecordBuffer& Buffer = OutputRecords.FindRef(PinName);
+			OutTotalPinRecords = Buffer.TotalPinRecords;
+			return Buffer.GetArray();
+		}
+		default:
+			OutTotalPinRecords = 0;
+			return TArray<FPinRecord>();
+	}
+}
+
+#endif
 
 FString UFlowNode::GetStatusStringForNodeAndAddOns() const
 {
@@ -1079,6 +1673,7 @@ FString UFlowNode::GetStatusStringForNodeAndAddOns() const
 	return CombinedStatusString;
 }
 
+#if WITH_EDITOR
 bool UFlowNode::GetStatusBackgroundColor(FLinearColor& OutColor) const
 {
 	return K2_GetStatusBackgroundColor(OutColor);
@@ -1099,3 +1694,28 @@ AActor* UFlowNode::GetActorToFocus()
 	return K2_GetActorToFocus();
 }
 #endif
+
+FString UFlowNode::GetIdentityTagDescription(const FGameplayTag& Tag)
+{
+	return Tag.IsValid() ? Tag.ToString() : MissingIdentityTag;
+}
+
+FString UFlowNode::GetIdentityTagsDescription(const FGameplayTagContainer& Tags)
+{
+	return Tags.IsEmpty() ? MissingIdentityTag : FString::JoinBy(Tags, LINE_TERMINATOR, [](const FGameplayTag& Tag) { return Tag.ToString(); });
+}
+
+FString UFlowNode::GetNotifyTagsDescription(const FGameplayTagContainer& Tags)
+{
+	return Tags.IsEmpty() ? MissingNotifyTag : FString::JoinBy(Tags, LINE_TERMINATOR, [](const FGameplayTag& Tag) { return Tag.ToString(); });
+}
+
+FString UFlowNode::GetClassDescription(const TSubclassOf<UObject> Class)
+{
+	return Class ? Class->GetName() : MissingClass;
+}
+
+FString UFlowNode::GetProgressAsString(const float Value)
+{
+	return FString::Printf(TEXT("%.*f"), 2, Value);
+}

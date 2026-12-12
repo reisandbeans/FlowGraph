@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "FlowSubsystem.h"
 
 #include "FlowAsset.h"
@@ -13,6 +12,7 @@
 #include "Engine/World.h"
 #include "Logging/MessageLog.h"
 #include "Misc/Paths.h"
+#include "Types/FlowIdentity.h"
 #include "UObject/UObjectHash.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowSubsystem)
@@ -23,11 +23,6 @@ FNativeFlowAssetEvent UFlowSubsystem::OnInstancedTemplateRemoved;
 #endif
 
 #define LOCTEXT_NAMESPACE "FlowSubsystem"
-
-UFlowSubsystem::UFlowSubsystem()
-	: LoadedSaveGame(nullptr)
-{
-}
 
 bool UFlowSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 {
@@ -40,7 +35,7 @@ bool UFlowSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 	}
 
 	// in this case, we simply create subsystem for every instance of the game
-	if (UFlowSettings::Get()->bCreateFlowSubsystemOnClients)
+	if (GetDefault<UFlowSettings>()->bCreateFlowSubsystemOnClients)
 	{
 		return true;
 	}
@@ -48,13 +43,15 @@ bool UFlowSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 	return Outer->GetWorld()->GetNetMode() < NM_Client;
 }
 
-void UFlowSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+UWorld* UFlowSubsystem::GetWorld() const
 {
+	return GetGameInstance()->GetWorld();
 }
 
 void UFlowSubsystem::Deinitialize()
 {
 	AbortActiveFlows();
+	ClearLoadedSaveGame();
 }
 
 void UFlowSubsystem::AbortActiveFlows()
@@ -76,15 +73,17 @@ void UFlowSubsystem::AbortActiveFlows()
 	RootInstances.Empty();
 }
 
-void UFlowSubsystem::StartRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const bool bAllowMultipleInstances /* = true */)
+void UFlowSubsystem::StartRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const TScriptInterface<IFlowDataPinValueSupplierInterface> DataPinValueSupplier, const bool bAllowMultipleInstances)
 {
 	if (FlowAsset)
 	{
 		if (UFlowAsset* NewFlow = CreateRootFlow(Owner, FlowAsset, bAllowMultipleInstances))
 		{
-			// todo: (gtaylor) In the future, we may want to provide a way to set a data pin value supplier
-			// for the root flow graph.
-			NewFlow->StartFlow();
+			// TODO (gtaylor) Not implementing output parameters "yet", 
+			// see Subgraph node for the pioneer implementation.
+			constexpr IFlowGraphOutputDataReceiverInterface* OutputDataReceiverInterface = nullptr;
+
+			NewFlow->StartFlow(DataPinValueSupplier.GetInterface(), OutputDataReceiverInterface);
 		}
 	}
 #if WITH_EDITOR
@@ -122,7 +121,7 @@ UFlowAsset* UFlowSubsystem::CreateRootFlow(UObject* Owner, UFlowAsset* FlowAsset
 	return NewFlow;
 }
 
-void UFlowSubsystem::FinishRootFlow(UObject* Owner, UFlowAsset* TemplateAsset, const EFlowFinishPolicy FinishPolicy)
+void UFlowSubsystem::FinishAndDeinitializeRootFlow(UObject* Owner, UFlowAsset* TemplateAsset, const EFlowFinishPolicy FinishPolicy)
 {
 	UFlowAsset* InstanceToFinish = nullptr;
 
@@ -135,14 +134,10 @@ void UFlowSubsystem::FinishRootFlow(UObject* Owner, UFlowAsset* TemplateAsset, c
 		}
 	}
 
-	if (InstanceToFinish)
-	{
-		RootInstances.Remove(InstanceToFinish);
-		InstanceToFinish->FinishFlow(FinishPolicy);
-	}
+	FinishAndDeinitializeInstance(InstanceToFinish, FinishPolicy);
 }
 
-void UFlowSubsystem::FinishAllRootFlows(UObject* Owner, const EFlowFinishPolicy FinishPolicy)
+void UFlowSubsystem::FinishAndDeinitializeAllRootFlows(UObject* Owner, const EFlowFinishPolicy FinishPolicy)
 {
 	TArray<UFlowAsset*> InstancesToFinish;
 
@@ -156,72 +151,121 @@ void UFlowSubsystem::FinishAllRootFlows(UObject* Owner, const EFlowFinishPolicy 
 
 	for (UFlowAsset* InstanceToFinish : InstancesToFinish)
 	{
+		FinishAndDeinitializeInstance(InstanceToFinish, FinishPolicy);
+	}
+}
+
+void UFlowSubsystem::FinishAndDeinitializeInstance(UFlowAsset* InstanceToFinish, const EFlowFinishPolicy FinishPolicy)
+{
+	if (InstanceToFinish)
+	{
 		RootInstances.Remove(InstanceToFinish);
-		InstanceToFinish->FinishFlow(FinishPolicy);
+
+		InstanceToFinish->FinishFlowInstance(FinishPolicy);
+		InstanceToFinish->DeinitializeInstance();
 	}
 }
 
 UFlowAsset* UFlowSubsystem::CreateSubFlow(UFlowNode_SubGraph* SubGraphNode, const FString& SavedInstanceName, const bool bPreloading /* = false */)
 {
-	UFlowAsset* NewInstance = nullptr;
+	// Callers validate SubGraphNode, so this only catches a broken caller
+	if (!ensureAlways(IsValid(SubGraphNode)))
+	{
+		return nullptr;
+	}
+
+	UFlowAsset* SubGraphOwner = SubGraphNode->GetFlowAsset();
+	UFlowAsset* AssetInstance = nullptr;
+
+	// Instance finished by the previous run of this node is replaced, so every run starts with fresh node instances.
+	// Preloaded instance is kept, as it hasn't started yet.
+	if (const UFlowAsset* PreviousInstance = InstancedSubFlows.FindRef(SubGraphNode))
+	{
+		if (PreviousInstance->HasStartedFlow()
+			&& (!SubGraphOwner || !SubGraphOwner->ActiveSubGraphs.Contains(SubGraphNode))
+			&& PreviousInstance->GetSubGraphFinishPolicy() != ESubGraphFinishPolicy::Reuse)
+		{
+			FinishSubFlow(SubGraphNode, EFlowFinishPolicy::Keep, true);
+		}
+	}
 
 	if (!InstancedSubFlows.Contains(SubGraphNode))
 	{
-		const TWeakObjectPtr<UObject> Owner = SubGraphNode->GetFlowAsset() ? SubGraphNode->GetFlowAsset()->GetOwner() : nullptr;
-		NewInstance = CreateFlowInstance(Owner, SubGraphNode->Asset.LoadSynchronous(), SavedInstanceName);
+		const TWeakObjectPtr<UObject> Owner = SubGraphOwner ? SubGraphOwner->GetOwner() : nullptr;
+		AssetInstance = CreateFlowInstance(Owner, SubGraphNode->Asset.LoadSynchronous(), SavedInstanceName, /*bStartReplication=*/false, SubGraphOwner);
 
-		if (NewInstance)
+		if (AssetInstance)
 		{
-			InstancedSubFlows.Add(SubGraphNode, NewInstance);
-
-			if (bPreloading)
-			{
-				NewInstance->PreloadNodes();
-			}
+			InstancedSubFlows.Add(SubGraphNode, AssetInstance);
 		}
 	}
 
 	if (InstancedSubFlows.Contains(SubGraphNode) && !bPreloading)
 	{
 		// get instanced asset from map - in case it was already instanced by calling CreateSubFlow() with bPreloading == true
-		UFlowAsset* AssetInstance = InstancedSubFlows[SubGraphNode];
+		AssetInstance = InstancedSubFlows[SubGraphNode];
 
-		AssetInstance->NodeOwningThisAssetInstance = SubGraphNode;
-		SubGraphNode->GetFlowAsset()->ActiveSubGraphs.Add(SubGraphNode, AssetInstance);
+		// ensure that asset instance reference to its SubGraph owner
+		if (!AssetInstance->NodeOwningThisAssetInstance.IsValid())
+		{
+			AssetInstance->NodeOwningThisAssetInstance = SubGraphNode;
+		}
+		check(AssetInstance->NodeOwningThisAssetInstance == SubGraphNode);
+
+		// clients receive SubGraph instance from its activation, not from preload
+		AssetInstance->StartReplication();
+
+		SubGraphOwner->ActiveSubGraphs.Add(SubGraphNode, AssetInstance);
 
 		// don't activate Start Node if we're loading Sub Graph from SaveGame
 		if (SavedInstanceName.IsEmpty())
 		{
-			AssetInstance->StartFlow(SubGraphNode);
+			AssetInstance->StartFlow(SubGraphNode, SubGraphNode);
 		}
 	}
 
-	return NewInstance;
+	return AssetInstance;
 }
 
-void UFlowSubsystem::RemoveSubFlow(UFlowNode_SubGraph* SubGraphNode, const EFlowFinishPolicy FinishPolicy)
+void UFlowSubsystem::FinishSubFlow(UFlowNode_SubGraph* SubGraphNode, const EFlowFinishPolicy FinishPolicy, const bool bRemoveInstance)
 {
-	if (InstancedSubFlows.Contains(SubGraphNode))
+	if (IsValid(SubGraphNode) && InstancedSubFlows.Contains(SubGraphNode))
 	{
+		// Delist this SubGraph node from its parent
+		if (UFlowAsset* SubGraphOwner = SubGraphNode->GetFlowAsset())
+		{
+			SubGraphOwner->ActiveSubGraphs.Remove(SubGraphNode);
+		}
+
+		// The Flow Asset instantiated by this SubGraph node
 		UFlowAsset* AssetInstance = InstancedSubFlows[SubGraphNode];
-		
-		SubGraphNode->GetFlowAsset()->ActiveSubGraphs.Remove(SubGraphNode);
-		InstancedSubFlows.Remove(SubGraphNode);
+		AssetInstance->FinishFlowInstance(FinishPolicy);
 
-		AssetInstance->FinishFlow(FinishPolicy);
+		if (bRemoveInstance)
+		{
+			InstancedSubFlows.Remove(SubGraphNode);
+			AssetInstance->DeinitializeInstance();
 
-		// Make sure to set the NodeOwningThisAssetInstance after the FinishFlow call, as it may be needed in the FinishFlow method
-		AssetInstance->NodeOwningThisAssetInstance = nullptr;
+			// Cleared only now, the owning node is needed during finish and deinitialize callbacks
+			AssetInstance->NodeOwningThisAssetInstance = nullptr;
+		}
+		else
+		{
+			// clients receive SubGraph instance only while it's active, the finished instance is kept on the server only
+			AssetInstance->StopReplication();
+		}
 	}
 }
 
-UFlowAsset* UFlowSubsystem::CreateFlowInstance(const TWeakObjectPtr<UObject> Owner, UFlowAsset* LoadedFlowAsset, FString NewInstanceName)
+UFlowAsset* UFlowSubsystem::CreateFlowInstance(const TWeakObjectPtr<UObject> Owner, UFlowAsset* LoadedFlowAsset, FString NewInstanceName, const bool bStartReplication, UFlowAsset* OwningFlowInstance)
 {
-	if (LoadedFlowAsset == nullptr)
+	const UObject* OwnerObject = Owner.Get();
+	if (!IsValid(LoadedFlowAsset) || !LoadedFlowAsset->CanBeInstanced(*LoadedFlowAsset, OwnerObject))
 	{
 		return nullptr;
 	}
 
+	const bool bTemplateAlreadyInstanced = InstancedTemplates.Contains(LoadedFlowAsset);
 	AddInstancedTemplate(LoadedFlowAsset);
 
 #if WITH_EDITOR
@@ -239,7 +283,28 @@ UFlowAsset* UFlowSubsystem::CreateFlowInstance(const TWeakObjectPtr<UObject> Own
 	}
 
 	UFlowAsset* NewInstance = NewObject<UFlowAsset>(this, LoadedFlowAsset->GetClass(), *NewInstanceName, RF_Transient, LoadedFlowAsset, false, nullptr);
+
+	UFlowAsset* ResolvedRoot = IsValid(OwningFlowInstance) ? OwningFlowInstance->GetOwningRootFlowInstance() : nullptr;
+	if (!IsValid(ResolvedRoot))
+	{
+		ResolvedRoot = IsValid(OwningFlowInstance) ? OwningFlowInstance : NewInstance;
+	}
+	NewInstance->OwningRootFlowInstance = ResolvedRoot;
+
+	if (!NewInstance->CanBeInstanced(*LoadedFlowAsset, OwnerObject))
+	{
+		if (!bTemplateAlreadyInstanced)
+		{
+			RemoveInstancedTemplate(LoadedFlowAsset);
+		}
+		return nullptr;
+	}
+
 	NewInstance->InitializeInstance(Owner, *LoadedFlowAsset);
+	if (bStartReplication)
+	{
+		NewInstance->StartReplication();
+	}
 
 	LoadedFlowAsset->AddInstance(NewInstance);
 
@@ -303,76 +368,95 @@ UFlowAsset* UFlowSubsystem::GetRootFlow(const UObject* Owner) const
 	return nullptr;
 }
 
-UWorld* UFlowSubsystem::GetWorld() const
-{
-	return GetGameInstance()->GetWorld();
-}
-
 void UFlowSubsystem::OnGameSaved(UFlowSaveGame* SaveGame)
 {
-	// clear existing data, in case we received reused SaveGame instance
-	// we only remove data for the current world + global Flow Graph instances (i.e. not bound to any world if created by UGameInstanceSubsystem)
-	// we keep data bound to other worlds
+	if (SaveGame)
+	{
+		OnGameSaved(SaveGame->FlowComponents, SaveGame->FlowInstances);
+	}
+}
+
+void UFlowSubsystem::OnGameSaved(TArray<FFlowComponentSaveData>& FlowComponents, TArray<FFlowAssetSaveData>& FlowInstances)
+{
+	// Clear existing data, in case we received data from a reused Save container.
+	// We only remove data for the current world, and Flow Graph instances are not bound to any world.
+	// We keep data bound to other worlds.
 	if (GetWorld())
 	{
 		const FString& WorldName = GetWorld()->GetName();
 
-		for (int32 i = SaveGame->FlowInstances.Num() - 1; i >= 0; i--)
+		for (int32 i = FlowInstances.Num() - 1; i >= 0; i--)
 		{
-			if (SaveGame->FlowInstances[i].WorldName.IsEmpty() || SaveGame->FlowInstances[i].WorldName == WorldName)
+			if (FlowInstances[i].WorldName.IsEmpty() || FlowInstances[i].WorldName == WorldName)
 			{
-				SaveGame->FlowInstances.RemoveAt(i);
+				FlowInstances.RemoveAt(i);
 			}
 		}
 
-		for (int32 i = SaveGame->FlowComponents.Num() - 1; i >= 0; i--)
+		for (int32 i = FlowComponents.Num() - 1; i >= 0; i--)
 		{
-			if (SaveGame->FlowComponents[i].WorldName.IsEmpty() || SaveGame->FlowComponents[i].WorldName == WorldName)
+			if (FlowComponents[i].WorldName.IsEmpty() || FlowComponents[i].WorldName == WorldName)
 			{
-				SaveGame->FlowComponents.RemoveAt(i);
+				FlowComponents.RemoveAt(i);
 			}
 		}
 	}
 
-	// save Flow Graphs
+	// Save Flow Graphs.
 	for (const TPair<UFlowAsset*, TWeakObjectPtr<UObject>>& RootInstance : ObjectPtrDecay(RootInstances))
 	{
-		if (RootInstance.Key && RootInstance.Value.IsValid())
+		UObject* RootOwner = RootInstance.Value.Get();
+		if (RootInstance.Key && RootOwner)
 		{
-			if (UFlowComponent* FlowComponent = Cast<UFlowComponent>(RootInstance.Value))
+			if (UFlowComponent* FlowComponent = Cast<UFlowComponent>(RootOwner))
 			{
-				FlowComponent->SaveRootFlow(SaveGame->FlowInstances);
+				if (FlowComponent->CanSave())
+				{
+					FlowComponent->SaveRootFlow(FlowInstances);
+				}
 			}
 			else
 			{
-				RootInstance.Key->SaveInstance(SaveGame->FlowInstances);
+				RootInstance.Key->SaveInstance(FlowInstances);
 			}
 		}
 	}
 
-	// save Flow Components
+	// Save Flow Components.
 	{
-		// retrieve all registered components
+		// Retrieve all registered components.
 		TArray<TWeakObjectPtr<UFlowComponent>> ComponentsArray;
 		FlowComponentRegistry.GenerateValueArray(ComponentsArray);
 
-		// ensure uniqueness of entries
+		// Ensure uniqueness of entries.
 		const TSet<TWeakObjectPtr<UFlowComponent>> RegisteredComponents = TSet<TWeakObjectPtr<UFlowComponent>>(ComponentsArray);
 
-		// write archives to SaveGame
 		for (const TWeakObjectPtr<UFlowComponent> RegisteredComponent : RegisteredComponents)
 		{
-			SaveGame->FlowComponents.Emplace(RegisteredComponent->SaveInstance());
+			UFlowComponent* FlowComponent = RegisteredComponent.Get();
+			if (FlowComponent && FlowComponent->CanSave())
+			{
+				FlowComponents.Emplace(FlowComponent->SaveInstance());
+			}
 		}
 	}
 }
 
 void UFlowSubsystem::OnGameLoaded(UFlowSaveGame* SaveGame)
 {
+	// Receive a standard Flow Save data container.
 	LoadedSaveGame = SaveGame;
 
-	// here's opportunity to apply loaded data to custom systems
-	// it's recommended to do this by overriding method in the subclass
+	// Here's an opportunity to apply loaded data to custom systems.
+	// Do this by overriding this method in the subclass.
+}
+
+void UFlowSubsystem::OnGameLoaded(TArray<FFlowComponentSaveData>& FlowComponents, TArray<FFlowAssetSaveData>& FlowInstances)
+{
+	// Create an object to store Flow Save data loaded from the custom data container. 
+	LoadedSaveGame = NewObject<UFlowSaveGame>(GetTransientPackage(), UFlowSaveGame::StaticClass());
+	LoadedSaveGame->FlowComponents = FlowComponents;
+	LoadedSaveGame->FlowInstances = FlowInstances;
 }
 
 UFlowAsset* UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const FString& SavedAssetInstanceName, const bool bAllowMultipleInstances)
@@ -382,16 +466,11 @@ UFlowAsset* UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, 
 		return nullptr;
 	}
 
-	for (const FFlowAssetSaveData& AssetRecord : LoadedSaveGame->FlowInstances)
+	if (const FFlowAssetSaveData* AssetRecord = GetLoadedAssetRecord(Owner, FlowAsset, SavedAssetInstanceName))
 	{
-		if (AssetRecord.InstanceName == SavedAssetInstanceName
-			&& (FlowAsset->IsBoundToWorld() == false || AssetRecord.WorldName == GetWorld()->GetName()))
+		if (UFlowAsset* LoadedInstance = CreateRootFlow(Owner, FlowAsset, bAllowMultipleInstances))
 		{
-			UFlowAsset* LoadedInstance = CreateRootFlow(Owner, FlowAsset, bAllowMultipleInstances);
-			if (LoadedInstance)
-			{
-				LoadedInstance->LoadInstance(AssetRecord);
-			}
+			LoadedInstance->LoadInstance(*AssetRecord);
 			return LoadedInstance;
 		}
 	}
@@ -401,26 +480,65 @@ UFlowAsset* UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, 
 
 void UFlowSubsystem::LoadSubFlow(UFlowNode_SubGraph* SubGraphNode, const FString& SavedAssetInstanceName)
 {
-	if (SubGraphNode->Asset.IsNull())
+	ensureAlways(SubGraphNode);
+
+	const UFlowAsset* SubGraphAsset = SubGraphNode->Asset.LoadSynchronous();
+	if (SubGraphAsset == nullptr || SavedAssetInstanceName.IsEmpty())
 	{
 		return;
 	}
 
-	UFlowAsset* SubGraphAsset = SubGraphNode->Asset.LoadSynchronous();
-
-	for (const FFlowAssetSaveData& AssetRecord : LoadedSaveGame->FlowInstances)
+	if (const FFlowAssetSaveData* AssetRecord = GetLoadedAssetRecord(SubGraphNode, SubGraphAsset, SavedAssetInstanceName))
 	{
-		if (AssetRecord.InstanceName == SavedAssetInstanceName
-			&& ((SubGraphAsset && SubGraphAsset->IsBoundToWorld() == false) || AssetRecord.WorldName == GetWorld()->GetName()))
+		UFlowAsset* LoadedInstance = CreateSubFlow(SubGraphNode, SavedAssetInstanceName);
+		if (LoadedInstance)
 		{
-			UFlowAsset* LoadedInstance = CreateSubFlow(SubGraphNode, SavedAssetInstanceName);
-			if (LoadedInstance)
-			{
-				LoadedInstance->LoadInstance(AssetRecord);
-			}
-			return;
+			LoadedInstance->LoadInstance(*AssetRecord);
 		}
 	}
+}
+
+const FFlowComponentSaveData* UFlowSubsystem::GetLoadedComponentRecord(const UFlowComponent* Component) const
+{
+	if (LoadedSaveGame)
+	{
+		const FName WorldName = Component->GetWorld()->GetFName();
+		const FName ActorName = Component->GetOwner()->GetFName();
+
+		for (const FFlowComponentSaveData& ComponentRecord : LoadedSaveGame->FlowComponents)
+		{
+			if (WorldName == FStringView(ComponentRecord.WorldName) && ActorName == FStringView(ComponentRecord.ActorInstanceName))
+			{
+				return &ComponentRecord;
+			}
+		}
+	}
+
+	return nullptr;
+}
+
+const FFlowAssetSaveData* UFlowSubsystem::GetLoadedAssetRecord(const UObject* Owner, const UFlowAsset* Asset, const FString& SavedAssetInstanceName) const
+{
+	if (LoadedSaveGame)
+	{
+		const FName& WorldName = GetWorld()->GetFName();
+		const bool bAssetBoundToWorld = Asset->IsBoundToWorld();
+
+		for (const FFlowAssetSaveData& AssetRecord : LoadedSaveGame->FlowInstances)
+		{
+			if (AssetRecord.InstanceName == SavedAssetInstanceName && (!bAssetBoundToWorld || AssetRecord.WorldName == WorldName))
+			{
+				return &AssetRecord;
+			}
+		}
+	}
+
+	return nullptr;
+}
+
+void UFlowSubsystem::ClearLoadedSaveGame()
+{
+	LoadedSaveGame = nullptr;
 }
 
 void UFlowSubsystem::RegisterComponent(UFlowComponent* Component)
@@ -523,9 +641,10 @@ TSet<UFlowComponent*> UFlowSubsystem::GetFlowComponentsByTag(const FGameplayTag 
 	TSet<UFlowComponent*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetClass()->IsChildOf(ComponentClass))
+		UFlowComponent* FlowComponent = Component.Get();
+		if (FlowComponent && FlowComponent->GetClass()->IsChildOf(ComponentClass))
 		{
-			Result.Emplace(Component.Get());
+			Result.Emplace(FlowComponent);
 		}
 	}
 
@@ -540,9 +659,10 @@ TSet<UFlowComponent*> UFlowSubsystem::GetFlowComponentsByTags(const FGameplayTag
 	TSet<UFlowComponent*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetClass()->IsChildOf(ComponentClass))
+		UFlowComponent* FlowComponent = Component.Get();
+		if (FlowComponent && FlowComponent->GetClass()->IsChildOf(ComponentClass))
 		{
-			Result.Emplace(Component.Get());
+			Result.Emplace(FlowComponent);
 		}
 	}
 
@@ -557,9 +677,11 @@ TSet<AActor*> UFlowSubsystem::GetFlowActorsByTag(const FGameplayTag Tag, const T
 	TSet<AActor*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetOwner()->GetClass()->IsChildOf(ActorClass))
+		const UFlowComponent* FlowComponent = Component.Get();
+		AActor* ComponentOwner = FlowComponent ? FlowComponent->GetOwner() : nullptr;
+		if (ComponentOwner && ComponentOwner->GetClass()->IsChildOf(ActorClass))
 		{
-			Result.Emplace(Component->GetOwner());
+			Result.Emplace(ComponentOwner);
 		}
 	}
 
@@ -574,9 +696,11 @@ TSet<AActor*> UFlowSubsystem::GetFlowActorsByTags(const FGameplayTagContainer Ta
 	TSet<AActor*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetOwner()->GetClass()->IsChildOf(ActorClass))
+		const UFlowComponent* FlowComponent = Component.Get();
+		AActor* ComponentOwner = FlowComponent ? FlowComponent->GetOwner() : nullptr;
+		if (ComponentOwner && ComponentOwner->GetClass()->IsChildOf(ActorClass))
 		{
-			Result.Emplace(Component->GetOwner());
+			Result.Emplace(ComponentOwner);
 		}
 	}
 
@@ -591,9 +715,11 @@ TMap<AActor*, UFlowComponent*> UFlowSubsystem::GetFlowActorsAndComponentsByTag(c
 	TMap<AActor*, UFlowComponent*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetOwner()->GetClass()->IsChildOf(ActorClass))
+		UFlowComponent* FlowComponent = Component.Get();
+		AActor* ComponentOwner = FlowComponent ? FlowComponent->GetOwner() : nullptr;
+		if (ComponentOwner && ComponentOwner->GetClass()->IsChildOf(ActorClass))
 		{
-			Result.Emplace(Component->GetOwner(), Component.Get());
+			Result.Emplace(ComponentOwner, FlowComponent);
 		}
 	}
 
@@ -608,9 +734,55 @@ TMap<AActor*, UFlowComponent*> UFlowSubsystem::GetFlowActorsAndComponentsByTags(
 	TMap<AActor*, UFlowComponent*> Result;
 	for (const TWeakObjectPtr<UFlowComponent>& Component : FoundComponents)
 	{
-		if (Component.IsValid() && Component->GetOwner()->GetClass()->IsChildOf(ActorClass))
+		UFlowComponent* FlowComponent = Component.Get();
+		AActor* ComponentOwner = FlowComponent ? FlowComponent->GetOwner() : nullptr;
+		if (ComponentOwner && ComponentOwner->GetClass()->IsChildOf(ActorClass))
 		{
-			Result.Emplace(Component->GetOwner(), Component.Get());
+			Result.Emplace(ComponentOwner, FlowComponent);
+		}
+	}
+
+	return Result;
+}
+
+TSet<UFlowComponent*> UFlowSubsystem::GetFlowComponentsByIdentity(const FFlowIdentity& Identity) const
+{
+	TSet<UFlowComponent*> Result;
+
+	if (Identity.IsValid())
+	{
+		TSet<TWeakObjectPtr<UFlowComponent>> FoundComponents;
+		FindComponents(Identity.IdentityTags, Identity.GetContainerMatchType(), Identity.IsExactMatch(), FoundComponents);
+
+		for (const TWeakObjectPtr<UFlowComponent>& WeakComponent : FoundComponents)
+		{
+			UFlowComponent* Component = WeakComponent.Get();
+			if (Identity.MatchesFilters(Component))
+			{
+				Result.Emplace(Component);
+			}
+		}
+	}
+
+	return Result;
+}
+
+TSet<AActor*> UFlowSubsystem::GetFlowActorsByIdentity(const FFlowIdentity& Identity) const
+{
+	TSet<AActor*> Result;
+
+	if (Identity.IsValid())
+	{
+		TSet<TWeakObjectPtr<UFlowComponent>> FoundComponents;
+		FindComponents(Identity.IdentityTags, Identity.GetContainerMatchType(), Identity.IsExactMatch(), FoundComponents);
+
+		for (const TWeakObjectPtr<UFlowComponent>& WeakComponent : FoundComponents)
+		{
+			const UFlowComponent* Component = WeakComponent.Get();
+			if (Identity.MatchesFilters(Component))
+			{
+				Result.Emplace(Component->GetOwner());
+			}
 		}
 	}
 
@@ -641,24 +813,34 @@ void UFlowSubsystem::FindComponents(const FGameplayTagContainer& Tags, const EGa
 	{
 		for (const FGameplayTag& Tag : Tags)
 		{
-			TArray<TWeakObjectPtr<UFlowComponent>> ComponentsPerTag;
-			FindComponents(Tag, bExactMatch, ComponentsPerTag);
-			OutComponents.Append(ComponentsPerTag);
+			if (Tag.IsValid())
+			{
+				TArray<TWeakObjectPtr<UFlowComponent>> ComponentsPerTag;
+				FindComponents(Tag, bExactMatch, ComponentsPerTag);
+				OutComponents.Append(ComponentsPerTag);
+			}
 		}
 	}
 	else // EGameplayContainerMatchType::All
 	{
 		TSet<TWeakObjectPtr<UFlowComponent>> ComponentsWithAnyTag;
+
+		// Seed the candidate pool using just the first valid tag, then filter down to only those that have all tags.
 		for (const FGameplayTag& Tag : Tags)
 		{
-			TArray<TWeakObjectPtr<UFlowComponent>> ComponentsPerTag;
-			FindComponents(Tag, bExactMatch, ComponentsPerTag);
-			ComponentsWithAnyTag.Append(ComponentsPerTag);
+			if (Tag.IsValid())
+			{
+				TArray<TWeakObjectPtr<UFlowComponent>> ComponentsPerTag;
+				FindComponents(Tag, bExactMatch, ComponentsPerTag);
+				ComponentsWithAnyTag.Append(ComponentsPerTag);
+				break;
+			}
 		}
 
 		for (const TWeakObjectPtr<UFlowComponent>& Component : ComponentsWithAnyTag)
 		{
-			if (Component.IsValid() && Component->IdentityTags.HasAllExact(Tags))
+			const UFlowComponent* FlowComponent = Component.Get();
+			if (FlowComponent && (bExactMatch ? FlowComponent->IdentityTags.HasAllExact(Tags) : FlowComponent->IdentityTags.HasAll(Tags)))
 			{
 				OutComponents.Emplace(Component);
 			}

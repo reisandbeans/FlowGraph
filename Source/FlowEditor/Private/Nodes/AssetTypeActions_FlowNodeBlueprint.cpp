@@ -1,6 +1,6 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/AssetTypeActions_FlowNodeBlueprint.h"
+
 #include "Nodes/FlowNodeBlueprintFactory.h"
 #include "Nodes/FlowNodeBlueprint.h"
 #include "Nodes/FlowNode.h"
@@ -17,7 +17,7 @@ FText FAssetTypeActions_FlowNodeBlueprint::GetName() const
 
 uint32 FAssetTypeActions_FlowNodeBlueprint::GetCategories()
 {
-	return UFlowGraphSettings::Get()->bExposeFlowNodeCreation ? FFlowEditorModule::FlowAssetCategory : 0;
+	return GetDefault<UFlowGraphSettings>()->bExposeFlowNodeCreation ? FFlowEditorModule::FlowAssetCategory : 0;
 }
 
 UClass* FAssetTypeActions_FlowNodeBlueprint::GetSupportedClass() const

@@ -1,9 +1,10 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Graph/FlowGraph.h"
+
 #include "Graph/FlowGraphSchema.h"
 #include "Graph/FlowGraphSchema_Actions.h"
 #include "Graph/Nodes/FlowGraphNode.h"
+#include "Graph/Nodes/FlowGraphNode_Reroute.h"
 #include "AddOns/FlowNodeAddOn.h"
 #include "Nodes/FlowNode.h"
 #include "FlowEditorLogChannels.h"
@@ -12,12 +13,12 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "EdGraph/EdGraphPin.h"
 #include "Logging/LogMacros.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowGraph)
 
 UFlowGraph::UFlowGraph(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
-	, GraphVersion(0)
 {
 	bLockUpdates = false;
 	bIsLoadingGraph = false;
@@ -28,7 +29,7 @@ void UFlowGraph::CreateGraph(UFlowAsset* InFlowAsset)
 	return CreateGraph(InFlowAsset, UFlowGraphSchema::StaticClass());
 }
 
-void UFlowGraph::CreateGraph(UFlowAsset* InFlowAsset, TSubclassOf<UFlowGraphSchema> FlowSchema)
+void UFlowGraph::CreateGraph(UFlowAsset* InFlowAsset, const TSubclassOf<UFlowGraphSchema> FlowSchema, const bool bCreateDefaultNodes)
 {
 	UFlowGraph* NewGraph = CastChecked<UFlowGraph>(FBlueprintEditorUtils::CreateNewGraph(InFlowAsset, NAME_None, StaticClass(), FlowSchema));
 	NewGraph->bAllowDeletion = false;
@@ -39,7 +40,16 @@ void UFlowGraph::CreateGraph(UFlowAsset* InFlowAsset, TSubclassOf<UFlowGraphSche
 	UFlowGraphSchema::GatherNodes();
 
 	InFlowAsset->FlowGraph = NewGraph;
-	InFlowAsset->FlowGraph->GetSchema()->CreateDefaultNodesForGraph(*InFlowAsset->FlowGraph);
+	InFlowAsset->OnValidateGraph.BindUObject(NewGraph, &UFlowGraph::ValidateGraphNodes);
+
+	// Policies are otherwise initialized only when the asset editor opens the graph.
+	// Nodes read them while being reconstructed, so this must precede creating any node.
+	InFlowAsset->SetupForEditing();
+
+	if (bCreateDefaultNodes)
+	{
+		InFlowAsset->FlowGraph->GetSchema()->CreateDefaultNodesForGraph(*InFlowAsset->FlowGraph);
+	}
 }
 
 void UFlowGraph::RefreshGraph()
@@ -83,6 +93,31 @@ void UFlowGraph::RefreshGraph()
 	}
 }
 
+void UFlowGraph::UpgradeAllFlowNodePins()
+{
+	if (UFlowAsset* FlowAsset = GetFlowAsset())
+	{
+		for (TPair<FGuid, TObjectPtr<UFlowNode>>& Node : FlowAsset->Nodes)
+		{
+			UFlowNode* FlowNode = Node.Value;
+			if (IsValid(FlowNode))
+			{
+				FlowNode->FixupDataPinTypes();
+				FlowNode->TryUpdateAutoDataPins();
+			}
+		}
+	}
+
+	for (UEdGraphNode* Node : Nodes)
+	{
+		if (UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Node))
+		{
+			FlowGraphNode->MarkNeedsFullReconstruction();
+			FlowGraphNode->ReconstructNode();
+		}
+	}
+}
+
 void UFlowGraph::RecursivelyRefreshAddOns(UFlowGraphNode& FromFlowGraphNode)
 {
 	// Refresh AddOns
@@ -122,11 +157,117 @@ void UFlowGraph::RecursivelyRefreshAddOns(UFlowGraphNode& FromFlowGraphNode)
 	}
 }
 
+void UFlowGraph::RecursivelySetupAllFlowGraphNodesForEditing(UFlowGraphNode& FromFlowGraphNode)
+{
+	UFlowNodeBase* FromNodeInstance = FromFlowGraphNode.GetFlowNodeBase();
+	if (IsValid(FromNodeInstance))
+	{
+		// Setup all the flow node (and SubNode) instances for editing
+		FromNodeInstance->SetupForEditing(FromFlowGraphNode);
+	}
+	else
+	{
+		// Reconstruct the node if the NodeInstance is missing
+		FromFlowGraphNode.ReconstructNode();
+	}
+
+	for (UFlowGraphNode* SubNode : FromFlowGraphNode.SubNodes)
+	{
+		// Setup all the flow SubNodes for editing
+		if (IsValid(SubNode))
+		{
+			SubNode->SetParentNodeForSubNode(&FromFlowGraphNode);
+
+			RecursivelySetupAllFlowGraphNodesForEditing(*SubNode);
+		}
+	}
+}
+
+void UFlowGraph::ProcessPendingRerouteTypeFixups()
+{
+	if (PendingRerouteTypeFixups.Num() == 0)
+	{
+		return;
+	}
+
+	// Move aside so re-entrancy (or new enqueue) doesn't invalidate iteration
+	TSet<TObjectPtr<UFlowGraphNode_Reroute>> Local = MoveTemp(PendingRerouteTypeFixups);
+	PendingRerouteTypeFixups.Reset();
+
+	for (UFlowGraphNode_Reroute* RerouteNode : Local)
+	{
+		if (IsValid(RerouteNode))
+		{
+			// This will call into reroute's centralized retype path via ReconfigureFromConnections()
+			RerouteNode->NodeConnectionListChanged();
+		}
+	}
+}
+
+void UFlowGraph::ProcessPendingNodeReconstructs()
+{
+	if (PendingNodeReconstructs.IsEmpty())
+	{
+		return;
+	}
+
+	TSet<TObjectPtr<UFlowGraphNode>> Local = MoveTemp(PendingNodeReconstructs);
+	PendingNodeReconstructs.Reset();
+
+	for (UFlowGraphNode* Node : Local)
+	{
+		if (IsValid(Node))
+		{
+			Node->MarkNeedsFullReconstruction();
+			Node->ReconstructNode();
+		}
+	}
+}
+
+void UFlowGraph::EnqueueRerouteTypeFixup(UFlowGraphNode_Reroute* RerouteNode)
+{
+	if (!IsValid(RerouteNode))
+	{
+		return;
+	}
+
+	// If not locked, run immediately (keeps behavior responsive outside paste/locked updates)
+	if (!IsLocked())
+	{
+		RerouteNode->NodeConnectionListChanged();
+		return;
+	}
+
+	PendingRerouteTypeFixups.Add(RerouteNode);
+}
+
+void UFlowGraph::EnqueueNodeReconstruct(UFlowGraphNode* Node)
+{
+	if (!IsValid(Node))
+	{
+		return;
+	}
+
+	// If updates are locked OR we're in a transaction OR saving/loading, defer.
+	if (IsLocked() || GIsTransacting || IsSavingGraph() || IsLoadingGraph())
+	{
+		PendingNodeReconstructs.Add(Node);
+		return;
+	}
+
+	// Otherwise do it now.
+	Node->MarkNeedsFullReconstruction();
+	Node->ReconstructNode();
+}
+
 void UFlowGraph::NotifyGraphChanged()
 {
-	if (UFlowAsset* FlowAsset = GetFlowAsset())
+	if (!IsLocked())
 	{
-		FlowAsset->HarvestNodeConnections();
+		if (UFlowAsset* FlowAsset = GetFlowAsset())
+		{
+			FlowAsset->HarvestNodeConnections();
+		}
 	}
 
 	Super::NotifyGraphChanged();
@@ -137,13 +278,8 @@ UFlowAsset* UFlowGraph::GetFlowAsset() const
 	return GetTypedOuter<UFlowAsset>();
 }
 
-void UFlowGraph::ValidateAsset(FFlowMessageLog& MessageLog)
+void UFlowGraph::ValidateGraphNodes(FFlowMessageLog& MessageLog) const
 {
-	if (UFlowAsset* FlowAsset = GetFlowAsset())
-	{
-		FlowAsset->ValidateAsset(MessageLog);
-	}
-
 	for (UEdGraphNode* Node : Nodes)
 	{
 		if (const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Node))
@@ -165,6 +301,16 @@ void UFlowGraph::Serialize(FArchive& Ar)
 	}
 }
 
+void UFlowGraph::PostLoad()
+{
+	Super::PostLoad();
+
+	if (UFlowAsset* FlowAsset = GetFlowAsset())
+	{
+		FlowAsset->OnValidateGraph.BindUObject(this, &UFlowGraph::ValidateGraphNodes);
+	}
+}
+
 void UFlowGraph::OnCreated()
 {
 	MarkVersion();
@@ -175,6 +321,14 @@ void UFlowGraph::OnLoaded()
 	check(GEditor);
 
 	bIsLoadingGraph = true;
+
+	UpdateVersion();
+
+	UFlowAsset* FlowAsset = GetFlowAsset();
+	if (IsValid(FlowAsset))
+	{
+		FlowAsset->SetupForEditing();
+	}
 
 	// Setup all the Nodes in the graph for editing
 	for (UEdGraphNode* Node : Nodes)
@@ -214,20 +368,26 @@ void UFlowGraph::Initialize()
 
 void UFlowGraph::UpdateVersion()
 {
-	if (GraphVersion == 1)
+	if (GraphVersion == CurrentGraphVersion)
 	{
 		return;
 	}
 
+	const int32 PrevGraphVersion = GraphVersion;
 	MarkVersion();
 	Modify();
 
 	// Insert any Version updating code here
+
+	if (PrevGraphVersion < 2)
+	{
+		UpgradeAllFlowNodePins();
+	}
 }
 
 void UFlowGraph::MarkVersion()
 {
-	GraphVersion = 1;
+	GraphVersion = CurrentGraphVersion;
 }
 
 void UFlowGraph::UpdateClassData()
@@ -256,17 +416,21 @@ void UFlowGraph::UpdateAsset(const int32 UpdateFlags)
 		return;
 	}
 
-	// UpdateAsset is called to do any reconciliation from the editor-version of the 
-	//  graph to the runtime version of the graph data.
-	// In our case, it will copy the AddOns from their editor-side UFlowGraphNode containers to
-	//  their runtime UFlowNode and/or UFlowNodeAddOn ::AddOn array entry (via OnUpdateAsset)
+	/* UpdateAsset is called to do any reconciliation from the editor-version of the 
+	 * graph to the runtime version of the graph data.
+	 * In our case, it will copy the AddOns from their editor-side UFlowGraphNode containers to
+	 * their runtime UFlowNode and/or UFlowNodeAddOn ::AddOn array entry. */
 	for (UEdGraphNode* Node : Nodes)
 	{
 		if (UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Node))
 		{
-			FlowGraphNode->OnUpdateAsset(UpdateFlags);
+			constexpr bool bForceReconstructNode = false;
+			FlowGraphNode->RebuildRuntimeAddOnsFromEditorSubNodes(bForceReconstructNode);
 		}
 	}
+
+	// Apply any node reconstructs that were requested while locked or transacting
+	ProcessPendingNodeReconstructs();
 }
 
 bool UFlowGraph::UpdateUnknownNodeClasses()
@@ -358,7 +522,11 @@ FString UFlowGraph::GetDeprecationMessage(const UClass* Class)
 
 void UFlowGraph::OnSubNodeDropped()
 {
+	// Historically this only harvested connections.
+	// Keep behavior, but ensure pending reconstructs are processed as well.
 	NotifyGraphChanged();
+
+	ProcessPendingNodeReconstructs();
 }
 
 void UFlowGraph::RemoveOrphanedNodes()
@@ -371,7 +539,13 @@ void UFlowGraph::RemoveOrphanedNodes()
 	// Obtain a list of all nodes actually in the asset and discard unused nodes
 	TArray<UObject*> AllInners;
 	constexpr bool bIncludeNestedObjects = false;
+	
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 8
 	GetObjectsWithOuter(GetOuter(), AllInners, bIncludeNestedObjects);
+#else
+	GetObjectsWithOuter(GetOuter(), AllInners, EGetObjectsFlags::None);
+#endif	
+
 	for (auto InnerIt = AllInners.CreateConstIterator(); InnerIt; ++InnerIt)
 	{
 		UObject* TestObject = *InnerIt;
@@ -380,25 +554,40 @@ void UFlowGraph::RemoveOrphanedNodes()
 			OnNodeInstanceRemoved(TestObject);
 
 			TestObject->SetFlags(RF_Transient);
+			
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 8
 			TestObject->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_ForceNoResetLoaders);
+#else
+			// from compilation warning
+			// "Rename will no longer call ResetLoaders making this flag no longer needed.
+			// Prefer REN_AllowPackageLinkerMismatch if you wish to intentionally allow the linker to contain references to objects whose names no longer match what was loaded from disk."
+			TestObject->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+#endif
 		}
 	}
 }
 
 void UFlowGraph::CollectAllNodeInstances(TSet<UObject*>& NodeInstances)
 {
-	for (UObject* NodeInstance : NodeInstances)
+	TArray<const UFlowGraphNode*> PendingGraphNodes;
+	for (const UEdGraphNode* Node : Nodes)
 	{
-		if (UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(NodeInstance))
+		if (const UFlowGraphNode* FlowGraphNode = Cast<UFlowGraphNode>(Node))
 		{
-			NodeInstances.Add(FlowGraphNode->GetFlowNodeBase());
+			PendingGraphNodes.Add(FlowGraphNode);
+		}
+	}
 
-			for (const UFlowGraphNode* SubNode : FlowGraphNode->SubNodes)
+	while (PendingGraphNodes.Num() > 0)
+	{
+		const UFlowGraphNode* FlowGraphNode = PendingGraphNodes.Pop();
+		NodeInstances.Add(FlowGraphNode->GetFlowNodeBase());
+
+		for (const UFlowGraphNode* SubNode : FlowGraphNode->SubNodes)
+		{
+			if (SubNode)
 			{
-				if (SubNode)
-				{
-					NodeInstances.Add(SubNode->GetFlowNodeBase());
-				}
+				PendingGraphNodes.Add(SubNode);
 			}
 		}
 	}
@@ -439,32 +628,21 @@ void UFlowGraph::LockUpdates()
 void UFlowGraph::UnlockUpdates()
 {
 	bLockUpdates = false;
+
+	// Apply any deferred reroute type updates first, while we're in a stable post-paste state.
+	ProcessPendingRerouteTypeFixups();
+
+	// Apply any deferred node reconstructs next (e.g. subnode changes during paste/transactions).
+	ProcessPendingNodeReconstructs();
+
+	// Existing behavior
 	UpdateAsset();
 }
 
-void UFlowGraph::RecursivelySetupAllFlowGraphNodesForEditing(UFlowGraphNode& FromFlowGraphNode)
+void UFlowGraph::UnlockUpdatesWithoutReconcile()
 {
-	UFlowNodeBase* FromNodeInstance = FromFlowGraphNode.GetFlowNodeBase();
-	if (IsValid(FromNodeInstance))
-	{
-		// Setup all the flow node (and SubNode) instances for editing
-		FromNodeInstance->SetupForEditing(FromFlowGraphNode);
-	}
-	else
-	{
-		// Reconstruct the node if the NodeInstance is missing
-		FromFlowGraphNode.ReconstructNode();
-	}
-
-	for (UFlowGraphNode* SubNode : FromFlowGraphNode.SubNodes)
-	{
-		// Setup all the flow SubNodes for editing
-		if (IsValid(SubNode))
-		{
-			SubNode->SetParentNodeForSubNode(&FromFlowGraphNode);
-
-			RecursivelySetupAllFlowGraphNodesForEditing(*SubNode);
-		}
-	}
+	bLockUpdates = false;
+	PendingRerouteTypeFixups.Reset();
+	PendingNodeReconstructs.Reset();
 }
 

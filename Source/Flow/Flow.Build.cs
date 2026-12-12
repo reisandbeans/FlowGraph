@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 using UnrealBuildTool;
 
 public class Flow : ModuleRules
@@ -8,14 +7,14 @@ public class Flow : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-		PublicDependencyModuleNames.AddRange(new[]
-		{
+		PublicDependencyModuleNames.AddRange(
+		[
 			"LevelSequence",
-			"StructUtils",
-		});
+			"NetCore"
+		]);
 
-		PrivateDependencyModuleNames.AddRange(new[]
-		{
+		PrivateDependencyModuleNames.AddRange(
+		[
 			"Core",
 			"CoreUObject",
 			"DeveloperSettings",
@@ -23,18 +22,22 @@ public class Flow : ModuleRules
 			"GameplayTags",
 			"MovieScene",
 			"MovieSceneTracks",
-			"NetCore",
 			"Slate",
 			"SlateCore"
-		});
+		]);
 
 		if (target.Type == TargetType.Editor)
 		{
-			PublicDependencyModuleNames.AddRange(new[]
-			{
+			PublicDependencyModuleNames.AddRange(
+			[
+				"GraphEditor",
 				"MessageLog",
+				"PropertyEditor",
+				"SourceControl",
 				"UnrealEd"
-			});
+			]);
 		}
+
+		SetupIrisSupport(target);
 	}
 }

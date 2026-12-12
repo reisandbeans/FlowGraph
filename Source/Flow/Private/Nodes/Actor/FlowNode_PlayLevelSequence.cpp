@@ -1,11 +1,13 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/Actor/FlowNode_PlayLevelSequence.h"
 
 #include "FlowAsset.h"
 #include "FlowLogChannels.h"
 #include "FlowSubsystem.h"
+#include "AddOns/FlowNodeAddOn.h"
+#include "LevelSequence/FlowLevelSequenceActor.h"
 #include "LevelSequence/FlowLevelSequencePlayer.h"
+#include "LevelSequence/IFlowPlayLevelSequenceAddOnInterface.h"
 
 #if WITH_EDITOR
 #include "MovieScene/MovieSceneFlowTrack.h"
@@ -13,7 +15,6 @@
 #endif
 
 #include "LevelSequence.h"
-#include "LevelSequenceActor.h"
 #include "VisualLogger/VisualLogger.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowNode_PlayLevelSequence)
@@ -21,19 +22,7 @@
 FFlowNodeLevelSequenceEvent UFlowNode_PlayLevelSequence::OnPlaybackStarted;
 FFlowNodeLevelSequenceEvent UFlowNode_PlayLevelSequence::OnPlaybackCompleted;
 
-UFlowNode_PlayLevelSequence::UFlowNode_PlayLevelSequence(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-	, bPlayReverse(false)
-	, bUseGraphOwnerAsTransformOrigin(false)
-	, bReplicates(false)
-	, bAlwaysRelevant(false)
-	, bApplyOwnerTimeDilation(true)
-	, LoadedSequence(nullptr)
-	, SequencePlayer(nullptr)
-	, CachedPlayRate(0)
-	, StartTime(0.0f)
-	, ElapsedTime(0.0f)
-	, TimeDilation(1.0f)
+UFlowNode_PlayLevelSequence::UFlowNode_PlayLevelSequence()
 {
 #if WITH_EDITOR
 	Category = TEXT("Actor");
@@ -55,14 +44,14 @@ UFlowNode_PlayLevelSequence::UFlowNode_PlayLevelSequence(const FObjectInitialize
 #if WITH_EDITOR
 TArray<FFlowPin> UFlowNode_PlayLevelSequence::GetContextOutputs() const
 {
+	TArray<FFlowPin> Pins = Super::GetContextOutputs();
+
 	if (Sequence.IsNull())
 	{
-		return TArray<FFlowPin>();
+		return Pins;
 	}
 
-	TArray<FFlowPin> Pins = {};
-
-	Sequence.LoadSynchronous();
+	(void)Sequence.LoadSynchronous();
 	if (Sequence && Sequence->GetMovieScene())
 	{
 		for (const UMovieSceneTrack* Track : Sequence->GetMovieScene()->GetTracks())
@@ -75,9 +64,10 @@ TArray<FFlowPin> UFlowNode_PlayLevelSequence::GetContextOutputs() const
 					{
 						for (const FString& EventName : FlowSection->GetAllEntryPoints())
 						{
-							if (!EventName.IsEmpty() && !Pins.Contains(EventName))
+							FFlowPin NewEventPin(EventName);
+							if (!EventName.IsEmpty() && !Pins.Contains(NewEventPin))
 							{
-								Pins.Emplace(EventName);
+								Pins.Emplace(NewEventPin);
 							}
 						}
 					}
@@ -100,23 +90,43 @@ void UFlowNode_PlayLevelSequence::PostEditChangeProperty(FPropertyChangedEvent& 
 }
 #endif
 
-void UFlowNode_PlayLevelSequence::PreloadContent()
+EFlowPreloadResult UFlowNode_PlayLevelSequence::PreloadContent()
 {
 #if ENABLE_VISUAL_LOG
-	UE_VLOG(this, LogFlow, Log, TEXT("Preloading"));
+	UE_VLOG(this, LogFlow, Log, TEXT("Preloading Content"));
 #endif
 
-	if (!Sequence.IsNull())
+	FLOW_ASSERT_ENUM_MAX(EFlowPreloadResult, 2);
+
+	if (Sequence.IsNull())
 	{
-		StreamableManager.RequestAsyncLoad({Sequence.ToSoftObjectPath()}, FStreamableDelegate());
+		return EFlowPreloadResult::Completed;
 	}
+
+	// Bind a weak delegate so NotifyPreloadComplete() is called when streaming finishes.
+	// If the asset is already cached, RequestAsyncLoad fires the delegate synchronously
+	// (safe — PendingPreloadCount is already set by TriggerPreload before this call).
+	PreloadHandle = StreamableManager.RequestAsyncLoad(
+		Sequence.ToSoftObjectPath(),
+		FStreamableDelegate::CreateWeakLambda(this, [this]()
+		{
+			NotifyPreloadComplete();
+		}));
+
+	return EFlowPreloadResult::PreloadInProgress;
 }
 
 void UFlowNode_PlayLevelSequence::FlushContent()
 {
 #if ENABLE_VISUAL_LOG
-	UE_VLOG(this, LogFlow, Log, TEXT("Flushing preload"));
+	UE_VLOG(this, LogFlow, Log, TEXT("Flushing Preloaded Content"));
 #endif
+
+	if (PreloadHandle.IsValid())
+	{
+		PreloadHandle->CancelHandle();
+		PreloadHandle.Reset();
+	}
 
 	if (!Sequence.IsNull())
 	{
@@ -124,9 +134,23 @@ void UFlowNode_PlayLevelSequence::FlushContent()
 	}
 }
 
+EFlowAddOnAcceptResult UFlowNode_PlayLevelSequence::AcceptFlowNodeAddOnChild_Implementation(
+	const UFlowNodeAddOn* AddOnTemplate,
+	const TArray<UFlowNodeAddOn*>& AdditionalAddOnsToAssumeAreChildren) const
+{
+	if (IFlowPlayLevelSequenceAddOnInterface::ImplementsInterfaceSafe(AddOnTemplate))
+	{
+		return EFlowAddOnAcceptResult::TentativeAccept;
+	}
+
+	return Super::AcceptFlowNodeAddOnChild_Implementation(AddOnTemplate, AdditionalAddOnsToAssumeAreChildren);
+}
+
 void UFlowNode_PlayLevelSequence::InitializeInstance()
 {
 	Super::InitializeInstance();
+
+	SequenceActor = nullptr;
 
 	// Cache Play Rate set by user
 	CachedPlayRate = PlaybackSettings.PlayRate;
@@ -137,8 +161,6 @@ void UFlowNode_PlayLevelSequence::CreatePlayer()
 	LoadedSequence = Sequence.LoadSynchronous();
 	if (LoadedSequence)
 	{
-		ALevelSequenceActor* SequenceActor;
-
 		AActor* OwningActor = TryGetRootFlowActorOwner();
 
 		// Apply AActor::CustomTimeDilation from owner of the Root Flow
@@ -148,7 +170,7 @@ void UFlowNode_PlayLevelSequence::CreatePlayer()
 		}
 
 		// Apply Transform Origin
-		AActor* TransformOriginActor = bUseGraphOwnerAsTransformOrigin ? OwningActor : nullptr;
+		const AActor* TransformOriginActor = bUseGraphOwnerAsTransformOrigin ? OwningActor : nullptr;
 
 		// Finally create the player
 		SequencePlayer = UFlowLevelSequencePlayer::CreateFlowLevelSequencePlayer(this, LoadedSequence, PlaybackSettings, CameraSettings, TransformOriginActor, bReplicates, bAlwaysRelevant, SequenceActor);
@@ -156,6 +178,17 @@ void UFlowNode_PlayLevelSequence::CreatePlayer()
 		if (SequencePlayer)
 		{
 			SequencePlayer->SetFlowEventReceiver(this);
+		}
+
+		// Notify add-ons so they can apply binding overrides before Play() is called
+		if (AFlowLevelSequenceActor* FlowSequenceActor = SequenceActor.Get())
+		{
+			ForEachAddOnForClass<UFlowPlayLevelSequenceAddOnInterface>([this, FlowSequenceActor, OwningActor](UFlowNodeAddOn& AddOn)
+			{
+				IFlowPlayLevelSequenceAddOnInterface* Interface = CastChecked<IFlowPlayLevelSequenceAddOnInterface>(&AddOn);
+				Interface->OnSequencePlayerCreated(*FlowSequenceActor, OwningActor);
+				return EFlowForEachAddOnFunctionReturnValue::Continue;
+			});
 		}
 
 		const FFrameRate FrameRate = LoadedSequence->GetMovieScene()->GetTickResolution();
@@ -166,6 +199,13 @@ void UFlowNode_PlayLevelSequence::CreatePlayer()
 
 void UFlowNode_PlayLevelSequence::ExecuteInput(const FName& PinName)
 {
+	// Since this node implements IFlowPreloadableInterface,
+	// we need to call this to allow the PreloadHelper to intercept preload-specific PinNames
+	if (DispatchExecuteInputToPreloadHelper(PinName))
+	{
+		return;
+	}
+
 	if (PinName == TEXT("Start"))
 	{
 		LoadedSequence = Sequence.LoadSynchronous();
@@ -199,11 +239,11 @@ void UFlowNode_PlayLevelSequence::ExecuteInput(const FName& PinName)
 	{
 		StopPlayback();
 	}
-	else if (PinName == TEXT("Pause"))
+	else if (PinName == TEXT("Pause") && SequencePlayer)
 	{
 		SequencePlayer->Pause();
 	}
-	else if (PinName == TEXT("Resume") && SequencePlayer->IsPaused())
+	else if (PinName == TEXT("Resume") && SequencePlayer && SequencePlayer->IsPaused())
 	{
 		SequencePlayer->Play();
 	}
@@ -292,6 +332,12 @@ void UFlowNode_PlayLevelSequence::Cleanup()
 		SequencePlayer = nullptr;
 	}
 
+	if (IsValid(SequenceActor) && SequenceActor->HasAuthority())
+	{
+		SequenceActor->Destroy();
+	}
+	SequenceActor = nullptr;
+
 	LoadedSequence = nullptr;
 	StartTime = 0.0f;
 	ElapsedTime = 0.0f;
@@ -320,6 +366,16 @@ FString UFlowNode_PlayLevelSequence::GetNodeDescription() const
 	return Sequence.IsNull() ? TEXT("[No sequence]") : Sequence.GetAssetName();
 }
 
+FString UFlowNode_PlayLevelSequence::GetStatusString() const
+{
+	return GetPlaybackProgress();
+}
+
+UObject* UFlowNode_PlayLevelSequence::GetAssetToEdit()
+{
+	return Sequence.IsNull() ? nullptr : Sequence.LoadSynchronous();
+}
+
 EDataValidationResult UFlowNode_PlayLevelSequence::ValidateNode()
 {
 	if (Sequence.IsNull())
@@ -330,16 +386,6 @@ EDataValidationResult UFlowNode_PlayLevelSequence::ValidateNode()
 
 	return EDataValidationResult::Valid;
 }
-
-FString UFlowNode_PlayLevelSequence::GetStatusString() const
-{
-	return GetPlaybackProgress();
-}
-
-UObject* UFlowNode_PlayLevelSequence::GetAssetToEdit()
-{
-	return Sequence.IsNull() ? nullptr : Sequence.LoadSynchronous();
-}
 #endif
 
 #if ENABLE_VISUAL_LOG
@@ -348,5 +394,16 @@ void UFlowNode_PlayLevelSequence::GrabDebugSnapshot(struct FVisualLogEntry* Snap
 	FVisualLogStatusCategory NewCategory = FVisualLogStatusCategory(TEXT("Sequence"));
 	NewCategory.Add(*Sequence.ToString(), FString());
 	Snapshot->Status.Add(NewCategory);
+}
+#endif
+
+#if WITH_EDITOR
+const FFlowAgentDoc& UFlowNode_PlayLevelSequence::GetAgentDoc() const
+{
+	static const FFlowAgentDoc Doc = MakeAgentDoc(
+		/*Guidance*/ TEXT("Attach AddOns implementing IFlowPlayLevelSequenceAddOnInterface to apply setup, such as actor binding overrides, after the sequence player is created and before playback begins. The plugin ships no such AddOn, projects provide their own. Enable bUseGraphOwnerAsTransformOrigin to play the sequence relative to the actor that created the root flow instance rather than world origin."),
+		/*Tags*/     { TEXT("actor"), TEXT("sequence"), TEXT("cutscene") },
+		/*Articles*/ {  });
+	return Doc;
 }
 #endif

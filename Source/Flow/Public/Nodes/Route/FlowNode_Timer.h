@@ -1,5 +1,4 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #pragma once
 
 #include "Engine/EngineTypes.h"
@@ -7,21 +6,29 @@
 #include "FlowNode_Timer.generated.h"
 
 /**
- * Triggers outputs after time elapsed
+ * Waits for CompletionTime seconds then fires the Completed output.
+ * Optionally fires the Step output repeatedly every StepTime seconds during the wait
+ * CompletionTime can be overridden via a data pin at runtime.
  */
-UCLASS(NotBlueprintable, meta = (DisplayName = "Timer", Keywords = "delay, step, tick"))
+UCLASS(NotBlueprintable, meta = (DisplayName = "Timer", Keywords = "delay step tick"))
 class FLOW_API UFlowNode_Timer : public UFlowNode
 {
-	GENERATED_UCLASS_BODY()
+	GENERATED_BODY()
+
+public:
+	UFlowNode_Timer();
 
 protected:
-	// If the value is closer to 0, Timer will complete in next tick
+	/* Total duration in seconds before the Completed output fires.
+	 * Values near 0 complete on the next tick.
+	 * Overridable via input data pin. */
 	UPROPERTY(EditAnywhere, Category = "Timer", meta = (ClampMin = 0.0f, DefaultForInputFlowPin, FlowPinType = Float))
-	float CompletionTime;
+	float CompletionTime = 1.0f;
 
-	// this allows to trigger other nodes multiple times before completing the Timer
+	/* If > 0, fires the Step output every StepTime seconds while waiting.
+	 * Set to 0 to disable periodic steps. */
 	UPROPERTY(EditAnywhere, Category = "Timer", meta = (ClampMin = 0.0f))
-	float StepTime;
+	float StepTime = 0.0f;
 
 	static FName INPIN_CompletionTime;
 
@@ -30,26 +37,27 @@ private:
 	FTimerHandle StepTimerHandle;
 
 	UPROPERTY(SaveGame)
-	float ResolvedCompletionTime;
+	float ResolvedCompletionTime = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float SumOfSteps;
+	float SumOfSteps = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float RemainingCompletionTime;
+	float RemainingCompletionTime = 0.0f;
 
 	UPROPERTY(SaveGame)
-	float RemainingStepTime;
+	float RemainingStepTime = 0.0f;
 
-protected:
+public:
 	virtual void InitializeInstance() override;
 	virtual void ExecuteInput(const FName& PinName) override;
 
+protected:
 	virtual void SetTimer();
 	virtual void Restart();
 
 	float ResolveCompletionTime() const;
-	
+
 private:
 	UFUNCTION()
 	void OnStep();
@@ -57,17 +65,23 @@ private:
 	UFUNCTION()
 	void OnCompletion();
 
-protected:
+public:
 	virtual void Cleanup() override;
 
+protected:
 	virtual void OnSave_Implementation() override;
 	virtual void OnLoad_Implementation() override;
-	
+
 #if WITH_EDITOR
 public:
-	virtual void UpdateNodeConfigText_Implementation() override;
+	virtual FString GetStatusString() const override;
 
 protected:
-	virtual FString GetStatusString() const override;
+	virtual void UpdateNodeConfigText_Implementation() override;
+#endif
+
+#if WITH_EDITOR
+public:
+	virtual const FFlowAgentDoc& GetAgentDoc() const override;
 #endif
 };

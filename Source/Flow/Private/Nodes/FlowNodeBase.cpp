@@ -1,46 +1,46 @@
 // Copyright https://github.com/MothCocoon/FlowGraph/graphs/contributors
-
 #include "Nodes/FlowNodeBase.h"
 
-#include "AddOns/FlowNodeAddOn.h"
 #include "FlowAsset.h"
 #include "FlowLogChannels.h"
 #include "FlowSubsystem.h"
 #include "FlowTypes.h"
+#include "AddOns/FlowNodeAddOn.h"
 #include "Interfaces/FlowDataPinValueSupplierInterface.h"
+#include "Interfaces/FlowNamedPropertiesSupplierInterface.h"
+#include "Nodes/FlowNode.h"
+#include "Types/FlowArray.h"
+#include "Types/FlowDataPinResults.h"
+#include "Types/FlowInjectComponentsManager.h"
+#include "Types/FlowPinTypesStandard.h"
+#include "Types/FlowNamedDataPinProperty.h"
 
 #include "Components/ActorComponent.h"
-#if WITH_EDITOR
-#include "Editor.h"
-#endif
-
 #include "Engine/Blueprint.h"
 #include "Engine/Engine.h"
 #include "Engine/ViewportStatsSubsystem.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
-#include "Misc/App.h"
 #include "Misc/Paths.h"
-#include "Serialization/MemoryReader.h"
-#include "Serialization/MemoryWriter.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(FlowNodeBase)
 
 using namespace EFlowForEachAddOnFunctionReturnValue_Classifiers;
 
-UFlowNodeBase::UFlowNodeBase(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-#if WITH_EDITORONLY_DATA
-	, GraphNode(nullptr)
-	, bDisplayNodeTitleWithoutPrefix(true)
-	, bCanDelete(true)
-	, bCanDuplicate(true)
-	, bNodeDeprecated(false)
-	, NodeDisplayStyle(FlowNodeStyle::Node)
-	, NodeStyle(EFlowNodeStyle::Invalid)
-	, NodeColor(FLinearColor::Black)
-#endif
+void UFlowNodeBase::SetGuid(const FGuid& NewGuid)
 {
+#if WITH_EDITOR
+	if (NodeGuid.IsValid() && NodeGuid != NewGuid && !PreviousGuidForPinRemapping.IsValid())
+	{
+		PreviousGuidForPinRemapping = NodeGuid;
+	}
+#endif
+
+	NodeGuid = NewGuid;
 }
 
 UWorld* UFlowNodeBase::GetWorld() const
@@ -67,22 +67,7 @@ void UFlowNodeBase::InitializeInstance()
 
 	if (!AddOns.IsEmpty())
 	{
-		TArray<UFlowNodeAddOn*> SourceAddOns = AddOns;
-		AddOns.Reset();
-
-		for (UFlowNodeAddOn* SourceAddOn : SourceAddOns)
-		{
-			// Create a new instance of each AddOn
-			if (IsValid(SourceAddOn))
-			{
-				UFlowNodeAddOn* NewAddOnInstance = NewObject<UFlowNodeAddOn>(this, SourceAddOn->GetClass(), NAME_None, RF_Transient, SourceAddOn, false, nullptr);
-				AddOns.Add(NewAddOnInstance);
-			}
-			else
-			{
-				LogError(FString::Printf(TEXT("Null AddOn found in node %s"), *GetName()), EFlowOnScreenMessageType::Permanent);
-			}
-		}
+		InstantiateAddOns();
 
 		for (UFlowNodeAddOn* AddOn : AddOns)
 		{
@@ -100,26 +85,7 @@ void UFlowNodeBase::DeinitializeInstance()
 	}
 
 	IFlowCoreExecutableInterface::DeinitializeInstance();
-}
-
-void UFlowNodeBase::PreloadContent()
-{
-	IFlowCoreExecutableInterface::PreloadContent();
-
-	for (UFlowNodeAddOn* AddOn : AddOns)
-	{
-		AddOn->PreloadContent();
-	}
-}
-
-void UFlowNodeBase::FlushContent()
-{
-	for (UFlowNodeAddOn* AddOn : AddOns)
-	{
-		AddOn->FlushContent();
-	}
-
-	IFlowCoreExecutableInterface::FlushContent();
+	ReleaseInjectedComponentUsers();
 }
 
 void UFlowNodeBase::OnActivate()
@@ -129,23 +95,6 @@ void UFlowNodeBase::OnActivate()
 	for (UFlowNodeAddOn* AddOn : AddOns)
 	{
 		AddOn->OnActivate();
-	}
-}
-
-void UFlowNodeBase::ExecuteInputForSelfAndAddOns(const FName& PinName)
-{
-	// AddOns can introduce input pins to Nodes without the Node being aware of the addition.
-	// To ensure that Nodes and AddOns only get the input pins signalled that they expect,
-	// we are filtering the PinName vs. the expected InputPins before carrying on with the ExecuteInput
-
-	if (IsSupportedInputPinName(PinName))
-	{
-		ExecuteInput(PinName);
-	}
-
-	for (UFlowNodeAddOn* AddOn : AddOns)
-	{
-		AddOn->ExecuteInputForSelfAndAddOns(PinName);
 	}
 }
 
@@ -171,12 +120,46 @@ void UFlowNodeBase::Cleanup()
 		AddOn->Cleanup();
 	}
 
+	ReleaseInjectedComponentUsers();
 	IFlowCoreExecutableInterface::Cleanup();
 }
 
-void UFlowNodeBase::TriggerOutputPin(const FFlowOutputPinHandle Pin, const bool bFinish, const EFlowPinActivationType ActivationType)
+void UFlowNodeBase::ReleaseInjectedComponentUsers()
 {
-	TriggerOutput(Pin.PinName, bFinish, ActivationType);
+	const UFlowAsset* FlowAsset = GetFlowAsset();
+	if (!IsValid(FlowAsset))
+	{
+		return;
+	}
+
+	UFlowInjectComponentsManager* LocalManager = FlowAsset->FindComponentInjectionManager();
+	if (IsValid(LocalManager))
+	{
+		LocalManager->UnregisterAllComponentUsers(*this);
+	}
+
+	UFlowInjectComponentsManager* RootManager = FlowAsset->FindComponentInjectionManagerInRootFlow();
+	if (IsValid(RootManager) && RootManager != LocalManager)
+	{
+		RootManager->UnregisterAllComponentUsers(*this);
+	}
+}
+
+void UFlowNodeBase::ExecuteInputForSelfAndAddOns(const FName& PinName)
+{
+	// AddOns can introduce input pins to Nodes without the Node being aware of the addition.
+	// To ensure that Nodes and AddOns only get the input pins signaled that they expect,
+	// we are filtering the PinName vs. the expected InputPins before carrying on with the ExecuteInput
+
+	if (IsSupportedInputPinName(PinName))
+	{
+		ExecuteInput(PinName);
+	}
+
+	for (UFlowNodeAddOn* AddOn : AddOns)
+	{
+		AddOn->ExecuteInputForSelfAndAddOns(PinName);
+	}
 }
 
 void UFlowNodeBase::TriggerOutput(const FString& PinName, const bool bFinish)
@@ -192,6 +175,11 @@ void UFlowNodeBase::TriggerOutput(const FText& PinName, const bool bFinish)
 void UFlowNodeBase::TriggerOutput(const TCHAR* PinName, const bool bFinish)
 {
 	TriggerOutput(FName(PinName), bFinish);
+}
+
+void UFlowNodeBase::TriggerOutputPin(const FFlowOutputPinHandle Pin, const bool bFinish, const EFlowPinActivationType ActivationType)
+{
+	TriggerOutput(Pin.PinName, bFinish, ActivationType);
 }
 
 const FFlowPin* UFlowNodeBase::FindFlowPinByName(const FName& PinName, const TArray<FFlowPin>& FlowPins)
@@ -259,17 +247,18 @@ TArray<FFlowPin> UFlowNodeBase::GetContextOutputs() const
 	return ContextOutputs;
 }
 
-FString UFlowNodeBase::GetStatusString() const
-{
-	return K2_GetStatusString();
-}
-#endif // WITH_EDITOR
+#endif
 
 UFlowAsset* UFlowNodeBase::GetFlowAsset() const
 {
 	// In the case of an AddOn, we want our containing FlowNode's Outer, not our own
 	const UFlowNode* FlowNode = GetFlowNodeSelfOrOwner();
-	return FlowNode && FlowNode->GetOuter() ? Cast<UFlowAsset>(FlowNode->GetOuter()) : Cast<UFlowAsset>(GetOuter());
+	if (FlowNode && FlowNode->GetOuter())
+	{
+		return Cast<UFlowAsset>(FlowNode->GetOuter());
+	}
+
+	return Cast<UFlowAsset>(GetOuter());
 }
 
 const UFlowNode* UFlowNodeBase::GetFlowNodeSelfOrOwner() const
@@ -318,78 +307,46 @@ UObject* UFlowNodeBase::TryGetRootFlowObjectOwner() const
 	return nullptr;
 }
 
-IFlowOwnerInterface* UFlowNodeBase::GetFlowOwnerInterface() const
+TArray<UFlowNodeBase*> UFlowNodeBase::BuildFlowNodeBaseAncestorChain(UFlowNodeBase& FromFlowNodeBase, bool bIncludeFromFlowNodeBase)
 {
-	const UFlowAsset* FlowAsset = GetFlowAsset();
-	if (!IsValid(FlowAsset))
+	TArray<UFlowNodeBase*> AncestorChain;
+
+	UFlowNodeBase* CurOuter = Cast<UFlowNodeBase>(FromFlowNodeBase.GetOuter());
+	while (IsValid(CurOuter))
 	{
-		return nullptr;
+		AncestorChain.Add(CurOuter);
+
+		CurOuter = Cast<UFlowNodeBase>(CurOuter->GetOuter());
 	}
 
-	const UClass* ExpectedOwnerClass = FlowAsset->GetExpectedOwnerClass();
-	if (!IsValid(ExpectedOwnerClass))
+	FlowArray::ReverseArray<UFlowNodeBase*, FDefaultAllocator>(AncestorChain);
+
+	if (bIncludeFromFlowNodeBase)
 	{
-		return nullptr;
+		AncestorChain.Add(&FromFlowNodeBase);
 	}
 
-	UObject* RootFlowOwner = FlowAsset->GetOwner();
-	if (!IsValid(RootFlowOwner))
-	{
-		return nullptr;
-	}
-
-	if (IFlowOwnerInterface* FlowOwnerInterface = TryGetFlowOwnerInterfaceFromRootFlowOwner(*RootFlowOwner, *ExpectedOwnerClass))
-	{
-		return FlowOwnerInterface;
-	}
-
-	if (IFlowOwnerInterface* FlowOwnerInterface = TryGetFlowOwnerInterfaceActor(*RootFlowOwner, *ExpectedOwnerClass))
-	{
-		return FlowOwnerInterface;
-	}
-
-	return nullptr;
+	return AncestorChain;
 }
 
-IFlowOwnerInterface* UFlowNodeBase::TryGetFlowOwnerInterfaceFromRootFlowOwner(UObject& RootFlowOwner, const UClass& ExpectedOwnerClass)
+void UFlowNodeBase::InstantiateAddOns()
 {
-	const UClass* RootFlowOwnerClass = RootFlowOwner.GetClass();
-	if (!IsValid(RootFlowOwnerClass))
+	TArray<UFlowNodeAddOn*> SourceAddOns = AddOns;
+	AddOns.Reset();
+
+	for (UFlowNodeAddOn* SourceAddOn : SourceAddOns)
 	{
-		return nullptr;
+		// Create a new instance of each AddOn
+		if (IsValid(SourceAddOn))
+		{
+			UFlowNodeAddOn* NewAddOnInstance = NewObject<UFlowNodeAddOn>(this, SourceAddOn->GetClass(), NAME_None, RF_Transient, SourceAddOn, false, nullptr);
+			AddOns.Add(NewAddOnInstance);
+		}
+		else
+		{
+			LogError(FString::Printf(TEXT("Null AddOn found in node %s"), *GetName()), EFlowOnScreenMessageType::Permanent);
+		}
 	}
-
-	if (!RootFlowOwnerClass->IsChildOf(&ExpectedOwnerClass))
-	{
-		return nullptr;
-	}
-
-	// If the immediate owner is the expected class type, return its FlowOwnerInterface
-	return CastChecked<IFlowOwnerInterface>(&RootFlowOwner);
-}
-
-IFlowOwnerInterface* UFlowNodeBase::TryGetFlowOwnerInterfaceActor(UObject& RootFlowOwner, const UClass& ExpectedOwnerClass)
-{
-	// Special case if the immediate owner is a component, also consider the component's owning actor
-	const UActorComponent* FlowComponent = Cast<UActorComponent>(&RootFlowOwner);
-	if (!IsValid(FlowComponent))
-	{
-		return nullptr;
-	}
-
-	AActor* ActorOwner = FlowComponent->GetOwner();
-	if (!IsValid(ActorOwner))
-	{
-		return nullptr;
-	}
-
-	const UClass* ActorOwnerClass = ActorOwner->GetClass();
-	if (!ActorOwnerClass->IsChildOf(&ExpectedOwnerClass))
-	{
-		return nullptr;
-	}
-
-	return CastChecked<IFlowOwnerInterface>(ActorOwner);
 }
 
 EFlowAddOnAcceptResult UFlowNodeBase::AcceptFlowNodeAddOnChild_Implementation(
@@ -400,10 +357,34 @@ EFlowAddOnAcceptResult UFlowNodeBase::AcceptFlowNodeAddOnChild_Implementation(
 	return EFlowAddOnAcceptResult::Undetermined;
 }
 
+bool UFlowNodeBase::HasOtherDirectAddOnChildMatching(const UClass& ClassOrInterface, const UFlowNodeAddOn* IgnoredAddOn, const TArray<UFlowNodeAddOn*>& AdditionalAddOnsToAssumeAreChildren) const
+{
+	const auto IsOtherMatchingAddOn = [&ClassOrInterface, IgnoredAddOn](const UFlowNodeAddOn* AddOn)
+	{
+		return IsValid(AddOn) && AddOn != IgnoredAddOn && AddOn->IsClassOrImplementsInterface(ClassOrInterface);
+	};
+
+	for (const UFlowNodeAddOn* AddOn : GetFlowNodeAddOnChildren())
+	{
+		if (IsOtherMatchingAddOn(AddOn))
+		{
+			return true;
+		}
+	}
+
+	for (const UFlowNodeAddOn* AddOn : AdditionalAddOnsToAssumeAreChildren)
+	{
+		if (IsOtherMatchingAddOn(AddOn))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
 #if WITH_EDITOR
-EFlowAddOnAcceptResult UFlowNodeBase::CheckAcceptFlowNodeAddOnChild(
-	const UFlowNodeAddOn* AddOnTemplate,
-	const TArray<UFlowNodeAddOn*>& AdditionalAddOnsToAssumeAreChildren) const
+EFlowAddOnAcceptResult UFlowNodeBase::CheckAcceptFlowNodeAddOnChild(const UFlowNodeAddOn* AddOnTemplate, const TArray<UFlowNodeAddOn*>& AdditionalAddOnsToAssumeAreChildren) const
 {
 	if (!IsValid(AddOnTemplate))
 	{
@@ -439,9 +420,11 @@ EFlowAddOnAcceptResult UFlowNodeBase::CheckAcceptFlowNodeAddOnChild(
 
 	return CombinedResult;
 }
-#endif // WITH_EDITOR
+#endif
 
-EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnConst(const FConstFlowNodeAddOnFunction& Function) const
+EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnConst(
+	const FConstFlowNodeAddOnFunction& Function,
+	EFlowForEachAddOnChildRule AddOnChildRule) const
 {
 	FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnFunctionReturnValue, 3);
 
@@ -461,18 +444,22 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnConst(const FCon
 			break;
 		}
 
-		ReturnValue = AddOn->ForEachAddOnConst(Function);
-
-		if (!ShouldContinueForEach(ReturnValue))
+		FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnChildRule, 2);
+		if (AddOnChildRule == EFlowForEachAddOnChildRule::AllChildren)
 		{
-			break;
+			ReturnValue = AddOn->ForEachAddOnConst(Function);
+
+			if (!ShouldContinueForEach(ReturnValue))
+			{
+				break;
+			}
 		}
 	}
 
 	return ReturnValue;
 }
 
-EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOn(const FFlowNodeAddOnFunction& Function) const
+EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOn(const FFlowNodeAddOnFunction& Function, const EFlowForEachAddOnChildRule AddOnChildRule) const
 {
 	FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnFunctionReturnValue, 3);
 
@@ -492,18 +479,22 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOn(const FFlowNode
 			break;
 		}
 
-		ReturnValue = AddOn->ForEachAddOn(Function);
-
-		if (!ShouldContinueForEach(ReturnValue))
+		FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnChildRule, 2);
+		if (AddOnChildRule == EFlowForEachAddOnChildRule::AllChildren)
 		{
-			break;
+			ReturnValue = AddOn->ForEachAddOn(Function);
+
+			if (!ShouldContinueForEach(ReturnValue))
+			{
+				break;
+			}
 		}
 	}
 
 	return ReturnValue;
 }
 
-EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClassConst(const UClass& InterfaceOrClass, const FConstFlowNodeAddOnFunction& Function) const
+EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClassConst(const UClass& InterfaceOrClass, const FConstFlowNodeAddOnFunction& Function, const EFlowForEachAddOnChildRule AddOnChildRule) const
 {
 	FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnFunctionReturnValue, 3);
 
@@ -516,9 +507,7 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClassConst(co
 			continue;
 		}
 
-		// InterfaceOrClass can either be the AddOn's UClass (or its superclass)
-		// or an interface (the UClass version) that its UClass implements 
-		if (AddOn->IsA(&InterfaceOrClass) || AddOn->GetClass()->ImplementsInterface(&InterfaceOrClass))
+		if (AddOn->IsClassOrImplementsInterface(InterfaceOrClass))
 		{
 			ReturnValue = Function(*AddOn);
 
@@ -528,18 +517,25 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClassConst(co
 			}
 		}
 
-		ReturnValue = AddOn->ForEachAddOnForClassConst(InterfaceOrClass, Function);
-
-		if (!ShouldContinueForEach(ReturnValue))
+		FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnChildRule, 2);
+		if (AddOnChildRule == EFlowForEachAddOnChildRule::AllChildren)
 		{
-			break;
+			ReturnValue = AddOn->ForEachAddOnForClassConst(InterfaceOrClass, Function);
+
+			if (!ShouldContinueForEach(ReturnValue))
+			{
+				break;
+			}
 		}
 	}
 
 	return ReturnValue;
 }
 
-EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClass(const UClass& InterfaceOrClass, const FFlowNodeAddOnFunction& Function) const
+EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClass(
+	const UClass& InterfaceOrClass,
+	const FFlowNodeAddOnFunction& Function,
+	EFlowForEachAddOnChildRule AddOnChildRule) const
 {
 	FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnFunctionReturnValue, 3);
 
@@ -552,9 +548,7 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClass(const U
 			continue;
 		}
 
-		// InterfaceOrClass can either be the AddOn's UClass (or its superclass)
-		// or an interface (the UClass version) that its UClass implements 
-		if (AddOn->IsA(&InterfaceOrClass) || AddOn->GetClass()->ImplementsInterface(&InterfaceOrClass))
+		if (AddOn->IsClassOrImplementsInterface(InterfaceOrClass))
 		{
 			ReturnValue = Function(*AddOn);
 
@@ -564,15 +558,269 @@ EFlowForEachAddOnFunctionReturnValue UFlowNodeBase::ForEachAddOnForClass(const U
 			}
 		}
 
-		ReturnValue = AddOn->ForEachAddOnForClass(InterfaceOrClass, Function);
-
-		if (!ShouldContinueForEach(ReturnValue))
+		FLOW_ASSERT_ENUM_MAX(EFlowForEachAddOnChildRule, 2);
+		if (AddOnChildRule == EFlowForEachAddOnChildRule::AllChildren)
 		{
-			break;
+			ReturnValue = AddOn->ForEachAddOnForClass(InterfaceOrClass, Function);
+
+			if (!ShouldContinueForEach(ReturnValue))
+			{
+				break;
+			}
 		}
 	}
 
 	return ReturnValue;
+}
+
+void UFlowNodeBase::InitializeReplica()
+{
+	InstantiateAddOns();
+
+	for (UFlowNodeAddOn* AddOn : AddOns)
+	{
+		AddOn->InitializeReplica();
+	}
+}
+
+void UFlowNodeBase::MarkReplicatedPropertiesDirty()
+{
+	if (UFlowNode* FlowNode = GetFlowNodeSelfOrOwner())
+	{
+		if (UFlowAsset* FlowAsset = FlowNode->GetFlowAsset())
+		{
+			FlowAsset->WriteReplicatedNodeState(*FlowNode);
+		}
+	}
+}
+
+#if WITH_EDITOR
+bool UFlowNodeBase::CanModifyFlowDataPinType() const
+{
+	return !IsPlacedInFlowAsset() || IsFlowNamedPropertiesSupplier();
+}
+
+bool UFlowNodeBase::ShowFlowDataPinValueInputPinCheckbox() const
+{
+	const bool bIsPlacedInFlowAsset = IsPlacedInFlowAsset();
+	return !bIsPlacedInFlowAsset;
+}
+
+bool UFlowNodeBase::ShowFlowDataPinValueClassFilter(const FFlowDataPinValue* Value) const
+{
+	const bool bIsPlacedInFlowAsset = IsPlacedInFlowAsset();
+	const bool bIsFlowNamedPropertiesSupplier = IsFlowNamedPropertiesSupplier();
+	return !bIsPlacedInFlowAsset || bIsFlowNamedPropertiesSupplier;
+}
+
+bool UFlowNodeBase::CanEditFlowDataPinValueClassFilter(const FFlowDataPinValue* Value) const
+{
+	const bool bIsPlacedInFlowAsset = IsPlacedInFlowAsset();
+	const bool bIsFlowNamedPropertiesSupplier = IsFlowNamedPropertiesSupplier();
+	return !bIsPlacedInFlowAsset || bIsFlowNamedPropertiesSupplier;
+}
+
+bool UFlowNodeBase::IsPlacedInFlowAsset() const
+{
+	return GetFlowAsset() != nullptr;
+}
+
+bool UFlowNodeBase::IsFlowNamedPropertiesSupplier() const
+{
+	return Implements<UFlowNamedPropertiesSupplierInterface>();
+}
+#endif
+
+FFlowDataPinResult UFlowNodeBase::TryResolveDataPin(FName PinName) const
+{
+	FFlowDataPinResult DataPinResult(EFlowDataPinResolveResult::Success);
+
+	const UFlowNode* FlowNode = GetFlowNodeSelfOrOwner();
+	UFlowNode::TFlowPinValueSupplierDataArray PinValueSupplierData;
+	if (!FlowNode->TryGetFlowDataPinSupplierDatasForPinName(PinName, PinValueSupplierData))
+	{
+		// If we could not build the PinValueDataSuppliers array,
+		// then the pin must be disconnected and have no default value available.
+		DataPinResult.Result = EFlowDataPinResolveResult::FailedWithError;
+
+		LogError(FString::Printf(TEXT("DataPin named '%s' could not be supplied with a value."), *PinName.ToString()), EFlowOnScreenMessageType::Temporary);
+
+		return DataPinResult;
+	}
+
+	// Iterate over the suppliers in inverse order
+	for (int32 Index = PinValueSupplierData.Num() - 1; Index >= 0; --Index)
+	{
+		const FFlowPinValueSupplierData& SupplierData = PinValueSupplierData[Index];
+
+		DataPinResult = SupplierData.PinValueSupplier->TrySupplyDataPin(SupplierData.SupplierPinName);
+
+		if (FlowPinType::IsSuccess(DataPinResult.Result))
+		{
+			return DataPinResult;
+		}
+	}
+
+	return DataPinResult;
+}
+
+// #FlowDataPinLegacy
+FFlowDataPinResult_Bool UFlowNodeBase::TryResolveDataPinAsBool(const FName& PinName) const
+{
+	FFlowDataPinResult_Bool BoolResolveResult;
+	BoolResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Bool>(PinName, BoolResolveResult.Value);
+	return BoolResolveResult;
+}
+
+FFlowDataPinResult_Int UFlowNodeBase::TryResolveDataPinAsInt(const FName& PinName) const
+{
+	FFlowDataPinResult_Int ResolveResult;
+	int32 Value = 0;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Int>(PinName, Value);
+	ResolveResult.Value = Value;
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Float UFlowNodeBase::TryResolveDataPinAsFloat(const FName& PinName) const
+{
+	FFlowDataPinResult_Float ResolveResult;
+	float Value = 0.0f;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Float>(PinName, Value);
+	ResolveResult.Value = Value;
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Name UFlowNodeBase::TryResolveDataPinAsName(const FName& PinName) const
+{
+	FFlowDataPinResult_Name ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Name>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_String UFlowNodeBase::TryResolveDataPinAsString(const FName& PinName) const
+{
+	FFlowDataPinResult_String ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_String>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Text UFlowNodeBase::TryResolveDataPinAsText(const FName& PinName) const
+{
+	FFlowDataPinResult_Text ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Text>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Enum UFlowNodeBase::TryResolveDataPinAsEnum(const FName& PinName) const
+{
+	const FFlowDataPinResult DataPinResult = TryResolveDataPin(PinName);
+	if (!FlowPinType::IsSuccess(DataPinResult.Result))
+	{
+		return FFlowDataPinResult_Enum(DataPinResult.Result);
+	}
+
+	const FFlowDataPinValue_Enum& Wrapper = DataPinResult.ResultValue.Get<FFlowDataPinValue_Enum>();
+
+	if (Wrapper.Values.IsEmpty())
+	{
+		return FFlowDataPinResult_Enum(EFlowDataPinResolveResult::FailedInsufficientValues);
+	}
+
+	const FFlowDataPinResult_Enum ResolveResult(Wrapper.Values[0], Wrapper.EnumClass.LoadSynchronous());
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Vector UFlowNodeBase::TryResolveDataPinAsVector(const FName& PinName) const
+{
+	FFlowDataPinResult_Vector ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Vector>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Rotator UFlowNodeBase::TryResolveDataPinAsRotator(const FName& PinName) const
+{
+	FFlowDataPinResult_Rotator ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Rotator>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Transform UFlowNodeBase::TryResolveDataPinAsTransform(const FName& PinName) const
+{
+	FFlowDataPinResult_Transform ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Transform>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_GameplayTag UFlowNodeBase::TryResolveDataPinAsGameplayTag(const FName& PinName) const
+{
+	FFlowDataPinResult_GameplayTag ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_GameplayTag>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_GameplayTagContainer UFlowNodeBase::TryResolveDataPinAsGameplayTagContainer(const FName& PinName) const
+{
+	FFlowDataPinResult_GameplayTagContainer ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_GameplayTagContainer>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_InstancedStruct UFlowNodeBase::TryResolveDataPinAsInstancedStruct(const FName& PinName) const
+{
+	FFlowDataPinResult_InstancedStruct ResolveResult;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_InstancedStruct>(PinName, ResolveResult.Value);
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Object UFlowNodeBase::TryResolveDataPinAsObject(const FName& PinName) const
+{
+	FFlowDataPinResult_Object ResolveResult;
+	TObjectPtr<UObject> Value;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Object>(PinName, Value);
+	ResolveResult.Value = Value;
+	return ResolveResult;
+}
+
+FFlowDataPinResult_Class UFlowNodeBase::TryResolveDataPinAsClass(const FName& PinName) const
+{
+	FFlowDataPinResult_Class ResolveResult;
+	TObjectPtr<UClass> Value;
+	ResolveResult.Result = TryResolveDataPinValue<FFlowPinType_Class>(PinName, Value);
+	ResolveResult.SetValueFromObjectPtr(Value);
+	return ResolveResult;
+}
+
+// --
+
+bool UFlowNodeBase::TryAddValueToFormatNamedArguments(const FFlowNamedDataPinProperty& NamedDataPinProperty, FFormatNamedArguments& InOutArguments) const
+{
+	if (NamedDataPinProperty.Name.IsNone() || !NamedDataPinProperty.DataPinValue.IsValid())
+	{
+		return false;
+	}
+
+	const FFlowDataPinValue& DataPinValue = NamedDataPinProperty.DataPinValue.Get();
+
+	const FFlowPinTypeName PinTypeName = DataPinValue.GetPinTypeName();
+	if (PinTypeName.IsNone())
+	{
+		return false;
+	}
+
+	const FFlowPinType* PinType = FFlowPinType::LookupPinType(PinTypeName);
+	if (!PinType)
+	{
+		return false;
+	}
+
+	FFormatArgumentValue FormatValue;
+	if (PinType->ResolveAndFormatPinValue(*this, NamedDataPinProperty.Name, FormatValue))
+	{
+		InOutArguments.Add(NamedDataPinProperty.Name.ToString(), FormatValue);
+		return true;
+	}
+
+	return false;
 }
 
 #if WITH_EDITOR
@@ -588,6 +836,11 @@ void UFlowNodeBase::SetGraphNode(UEdGraphNode* NewGraphNode)
 	GraphNode = NewGraphNode;
 
 	UpdateNodeConfigText();
+}
+
+void UFlowNodeBase::SetCanDelete(const bool CanDelete)
+{
+	bCanDelete = CanDelete;
 }
 
 void UFlowNodeBase::SetupForEditing(UEdGraphNode& EdGraphNode)
@@ -625,9 +878,23 @@ void UFlowNodeBase::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 
 	UpdateNodeConfigText();
 }
+#endif
 
+FString UFlowNodeBase::GetStatusString() const
+{
+	return K2_GetStatusString();
+}
+
+#if WITH_EDITOR
 FString UFlowNodeBase::GetNodeCategory() const
 {
+	// Category declared in class metadata, for script-defined nodes (e.g. AngelScript) that have no UBlueprint to hold BlueprintCategory.
+	const FString& MetadataCategory = GetClass()->GetMetaData(TEXT("BlueprintCategoryName"));
+	if (!MetadataCategory.IsEmpty())
+	{
+		return MetadataCategory;
+	}
+
 	if (GetClass()->ClassGeneratedBy)
 	{
 		const FString& BlueprintCategory = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintCategory;
@@ -637,7 +904,7 @@ FString UFlowNodeBase::GetNodeCategory() const
 		}
 	}
 
-	return Category;
+	return K2_GetNodeCategory();
 }
 
 bool UFlowNodeBase::GetDynamicTitleColor(FLinearColor& OutColor) const
@@ -654,58 +921,28 @@ bool UFlowNodeBase::GetDynamicTitleColor(FLinearColor& OutColor) const
 
 FText UFlowNodeBase::GetNodeTitle() const
 {
-	if (GetClass()->ClassGeneratedBy)
+	if (HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 	{
-		const FString& BlueprintTitle = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDisplayName;
-		if (!BlueprintTitle.IsEmpty())
-		{
-			return FText::FromString(BlueprintTitle);
-		}
+		// For the archetype of the node (e.g. in the node selection UI), only use the default value
+		return UFlowNodeBase::K2_GetNodeTitle_Implementation();
 	}
-
-	static const FName NAME_DisplayName(TEXT("DisplayName"));
-	if (bDisplayNodeTitleWithoutPrefix && !GetClass()->HasMetaData(NAME_DisplayName))
+	else
 	{
-		return GetGeneratedDisplayName();
+		return K2_GetNodeTitle();
 	}
-
-	return GetClass()->GetDisplayNameText();
 }
 
 FText UFlowNodeBase::GetNodeToolTip() const
 {
-	if (GetClass()->ClassGeneratedBy)
+	if (HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 	{
-		const FString& BlueprintToolTip = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDescription;
-		if (!BlueprintToolTip.IsEmpty())
-		{
-			return FText::FromString(BlueprintToolTip);
-		}
+		// For the archetype of the node (e.g. in the node selection UI), only use the default value
+		return UFlowNodeBase::K2_GetNodeToolTip_Implementation();
 	}
-
-	static const FName NAME_Tooltip(TEXT("Tooltip"));
-	if (bDisplayNodeTitleWithoutPrefix && !GetClass()->HasMetaData(NAME_Tooltip))
+	else
 	{
-		return GetGeneratedDisplayName();
+		return K2_GetNodeToolTip();
 	}
-
-	// GetClass()->GetToolTipText() can return meta = (DisplayName = ... ), but ignore BlueprintDisplayName even if it is BP Node
-	if (GetClass()->ClassGeneratedBy)
-	{
-		const FString& BlueprintTitle = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDisplayName;
-		if (!BlueprintTitle.IsEmpty())
-		{
-			return FText::FromString(BlueprintTitle);
-		}
-	}
-
-
-	return GetClass()->GetToolTipText();
-}
-
-FText UFlowNodeBase::GetNodeConfigText() const
-{
-	return DevNodeConfigText;
 }
 
 FText UFlowNodeBase::GetGeneratedDisplayName() const
@@ -719,6 +956,37 @@ FText UFlowNodeBase::GetGeneratedDisplayName() const
 	}
 
 	return GetClass()->GetMetaDataText(NAME_GeneratedDisplayName);
+}
+
+FString UFlowNodeBase::GetInheritedNodeKeywords(const UClass* NodeClass)
+{
+	static const FName NAME_Keywords(TEXT("Keywords"));
+	static const TCHAR* Delimiters[] = {TEXT(" "), TEXT(","), TEXT("\t")};
+
+	TArray<FString> Keywords;
+	for (const UClass* Class = NodeClass; Class; Class = Class->GetSuperClass())
+	{
+		TArray<FString> ClassKeywords;
+		Class->GetMetaData(NAME_Keywords).ParseIntoArray(ClassKeywords, Delimiters, UE_ARRAY_COUNT(Delimiters));
+		for (FString& Keyword : ClassKeywords)
+		{
+			const bool bAlreadyAdded = Keywords.ContainsByPredicate([&Keyword](const FString& Existing)
+			{
+				return Existing.Equals(Keyword, ESearchCase::IgnoreCase);
+			});
+			if (!bAlreadyAdded)
+			{
+				Keywords.Add(MoveTemp(Keyword));
+			}
+		}
+
+		if (Class == UFlowNodeBase::StaticClass() || !Class->IsChildOf<UFlowNodeBase>())
+		{
+			break;
+		}
+	}
+
+	return FString::Join(Keywords, TEXT(" "));
 }
 
 void UFlowNodeBase::EnsureNodeDisplayStyle()
@@ -776,34 +1044,138 @@ void UFlowNodeBase::EnsureNodeDisplayStyle()
 		Modify();
 	}
 }
-
-FString UFlowNodeBase::GetNodeDescription() const
-{
-	return K2_GetNodeDescription();
-}
 #endif
+
+FText UFlowNodeBase::K2_GetNodeTitle_Implementation() const
+{
+#if WITH_EDITOR
+	if (GetClass()->ClassGeneratedBy)
+	{
+		const FString& BlueprintTitle = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDisplayName;
+		if (!BlueprintTitle.IsEmpty())
+		{
+			return FText::FromString(BlueprintTitle);
+		}
+	}
+
+	static const FName NAME_DisplayName(TEXT("DisplayName"));
+	if (bDisplayNodeTitleWithoutPrefix && !GetClass()->HasMetaData(NAME_DisplayName))
+	{
+		return GetGeneratedDisplayName();
+	}
+
+	return GetClass()->GetDisplayNameText();
+#else
+	return FText::GetEmpty();
+#endif
+}
+
+FText UFlowNodeBase::K2_GetNodeToolTip_Implementation() const
+{
+#if WITH_EDITOR
+	if (GetClass()->ClassGeneratedBy)
+	{
+		const FString& BlueprintToolTip = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDescription;
+		if (!BlueprintToolTip.IsEmpty())
+		{
+			return FText::FromString(BlueprintToolTip);
+		}
+	}
+
+	static const FName NAME_Tooltip(TEXT("Tooltip"));
+	if (bDisplayNodeTitleWithoutPrefix && !GetClass()->HasMetaData(NAME_Tooltip))
+	{
+		return GetGeneratedDisplayName();
+	}
+
+	// GetClass()->GetToolTipText() can return meta = (DisplayName = ... ), but ignore BlueprintDisplayName even if it is BP Node
+	if (GetClass()->ClassGeneratedBy)
+	{
+		const FString& BlueprintTitle = Cast<UBlueprint>(GetClass()->ClassGeneratedBy)->BlueprintDisplayName;
+		if (!BlueprintTitle.IsEmpty())
+		{
+			return FText::FromString(BlueprintTitle);
+		}
+	}
+
+	return GetClass()->GetToolTipText();
+#else
+	return FText::GetEmpty();
+#endif
+}
+
+FString UFlowNodeBase::K2_GetNodeCategory_Implementation() const
+{
+#if WITH_EDITORONLY_DATA
+	return Category;
+#else
+	return "";
+#endif
+}
+
+FText UFlowNodeBase::GetNodeConfigText() const
+{
+#if WITH_EDITORONLY_DATA
+	return DevNodeConfigText;
+#else
+	return FText::GetEmpty();
+#endif
+}
 
 void UFlowNodeBase::SetNodeConfigText(const FText& NodeConfigText)
 {
 #if WITH_EDITOR
 	if (!NodeConfigText.EqualTo(DevNodeConfigText))
 	{
-		Modify();
-
 		DevNodeConfigText = NodeConfigText;
 	}
-#endif // WITH_EDITOR
+#endif
 }
 
 void UFlowNodeBase::UpdateNodeConfigText_Implementation()
 {
 }
 
+#if WITH_EDITOR
+FString UFlowNodeBase::GetNodeDescription() const
+{
+	return K2_GetNodeDescription();
+}
+
+FString UFlowNodeBase::GetAddOnDescriptions() const
+{
+	FString Result;
+
+	for (const UFlowNodeBase* Addon : AddOns)
+	{
+		const FString& Description = Addon->GetNodeDescription();
+		if (!Description.IsEmpty())
+		{
+			Result.Append(Description).Append(LINE_TERMINATOR);
+		}
+	}
+
+	return Result;
+}
+#endif
+
 void UFlowNodeBase::LogError(FString Message, const EFlowOnScreenMessageType OnScreenMessageType) const
 {
-#if !UE_BUILD_SHIPPING
+#if !NO_LOGGING || UE_ENABLE_DEBUG_DRAWING
 	if (BuildMessage(Message))
 	{
+		// Output Log
+		UE_LOG(LogFlow, Error, TEXT("%s"), *Message);
+
+#if WITH_EDITOR
+		if (GEditor)
+		{
+			// Message Log
+			GetFlowAsset()->GetTemplateAsset()->LogError(Message, this);
+		}
+#endif
+
+#if UE_ENABLE_DEBUG_DRAWING
 		// OnScreen Message
 		if (OnScreenMessageType == EFlowOnScreenMessageType::Permanent)
 		{
@@ -814,7 +1186,7 @@ void UFlowNodeBase::LogError(FString Message, const EFlowOnScreenMessageType OnS
 					StatsSubsystem->AddDisplayDelegate([WeakThis = TWeakObjectPtr<const UFlowNodeBase>(this), Message](FText& OutText, FLinearColor& OutColor)
 					{
 						const UFlowNodeBase* ThisPtr = WeakThis.Get();
-						if (ThisPtr && ThisPtr->GetFlowNodeSelfOrOwner()->GetActivationState() != EFlowNodeState::NeverActivated)
+						if (ThisPtr && ThisPtr->GetFlowNodeSelfOrOwner() && ThisPtr->GetFlowNodeSelfOrOwner()->GetActivationState() != EFlowNodeState::NeverActivated)
 						{
 							OutText = FText::FromString(Message);
 							OutColor = FLinearColor::Red;
@@ -826,19 +1198,9 @@ void UFlowNodeBase::LogError(FString Message, const EFlowOnScreenMessageType OnS
 				}
 			}
 		}
-		else
+		else if (OnScreenMessageType == EFlowOnScreenMessageType::Temporary)
 		{
 			GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Red, Message);
-		}
-
-		// Output Log
-		UE_LOG(LogFlow, Error, TEXT("%s"), *Message);
-
-#if WITH_EDITOR
-		if (GEditor)
-		{
-			// Message Log
-			GetFlowAsset()->GetTemplateAsset()->LogError(Message, this);
 		}
 #endif
 	}
@@ -847,7 +1209,7 @@ void UFlowNodeBase::LogError(FString Message, const EFlowOnScreenMessageType OnS
 
 void UFlowNodeBase::LogWarning(FString Message) const
 {
-#if !UE_BUILD_SHIPPING
+#if !NO_LOGGING
 	if (BuildMessage(Message))
 	{
 		// Output Log
@@ -866,7 +1228,7 @@ void UFlowNodeBase::LogWarning(FString Message) const
 
 void UFlowNodeBase::LogNote(FString Message) const
 {
-#if !UE_BUILD_SHIPPING
+#if !NO_LOGGING
 	if (BuildMessage(Message))
 	{
 		// Output Log
@@ -885,7 +1247,7 @@ void UFlowNodeBase::LogNote(FString Message) const
 
 void UFlowNodeBase::LogVerbose(FString Message) const
 {
-#if !UE_BUILD_SHIPPING
+#if !NO_LOGGING
 	if (BuildMessage(Message))
 	{
 		// Output Log
@@ -894,7 +1256,7 @@ void UFlowNodeBase::LogVerbose(FString Message) const
 #endif
 }
 
-#if !UE_BUILD_SHIPPING
+#if !NO_LOGGING || UE_ENABLE_DEBUG_DRAWING
 bool UFlowNodeBase::BuildMessage(FString& Message) const
 {
 	const UFlowAsset* FlowAsset = GetFlowAsset();
@@ -910,366 +1272,37 @@ bool UFlowNodeBase::BuildMessage(FString& Message) const
 }
 #endif
 
-EFlowDataPinResolveResult UFlowNodeBase::TryResolveDataPinPrerequisites(const FName& PinName, const UFlowNode*& FlowNode, const FFlowPin*& FlowPin, EFlowPinType PinType) const
+#if WITH_EDITOR
+EDataValidationResult UFlowNodeBase::ValidateNode()
 {
-	FlowNode = GetFlowNodeSelfOrOwner();
+	EDataValidationResult ValidationResult = EDataValidationResult::NotValidated;
 
-	if (!IsValid(FlowNode))
+	if (GetClass()->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(UFlowNodeBase, K2_ValidateNode)))
 	{
-		LogError(FString::Printf(TEXT("Unexpected for %s to not have an associated FlowNode"), *GetName()), EFlowOnScreenMessageType::Temporary);
-
-		return EFlowDataPinResolveResult::FailedWithError;
+		ValidationResult = K2_ValidateNode();
 	}
 
-	FlowPin = FindFlowPinByName(PinName, FlowNode->GetInputPins());
-	if (!FlowPin)
-	{
-		return EFlowDataPinResolveResult::FailedMissingPin;
-	}
+	return ValidationResult;
+}
+#endif
 
-	if (FlowPin->GetPinType() != PinType)
-	{
-		return EFlowDataPinResolveResult::FailedMismatchedType;
-	}
-
-	return EFlowDataPinResolveResult::Success;
+void UFlowNodeBase::LogValidationError(const FString& Message)
+{
+#if WITH_EDITOR
+	ValidationLog.Error<UFlowNodeBase>(*Message, this);
+#endif
 }
 
-// Must implement TryResolveDataPinAs...() for every EFlowPinType
-FLOW_ASSERT_ENUM_MAX(EFlowPinType, 16);
-
-template <typename TFlowDataPinResultType, EFlowPinType PinType>
-bool TResolveDataPinWorkingData<TFlowDataPinResultType, PinType>::TrySetupWorkingData(const FName& PinName, const UFlowNodeBase& FlowNodeBase)
+void UFlowNodeBase::LogValidationWarning(const FString& Message)
 {
-	DataPinResult.Result = FlowNodeBase.TryResolveDataPinPrerequisites(PinName, FlowNode, FlowPin, PinType);
-	if (DataPinResult.Result != EFlowDataPinResolveResult::Success)
-	{
-		return false;
-	}
-
-	if (!FlowNode->TryGetFlowDataPinSupplierDatasForPinName(FlowPin->PinName, PinValueSupplierDatas))
-	{
-		return false;
-	}
-
-	// If we could not build the PinValueDataSuppliers array, 
-	// then the pin must be disconnected and have no default value available.
-	DataPinResult.Result = EFlowDataPinResolveResult::FailedUnconnected;
-
-	return true;
+#if WITH_EDITOR
+	ValidationLog.Warning<UFlowNodeBase>(*Message, this);
+#endif
 }
 
-FFlowDataPinResult_Bool UFlowNodeBase::TryResolveDataPinAsBool(const FName& PinName) const
+void UFlowNodeBase::LogValidationNote(const FString& Message)
 {
-	TResolveDataPinWorkingData<FFlowDataPinResult_Bool, EFlowPinType::Bool> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsBool(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Int UFlowNodeBase::TryResolveDataPinAsInt(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Int, EFlowPinType::Int> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsInt(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Float UFlowNodeBase::TryResolveDataPinAsFloat(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Float, EFlowPinType::Float> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsFloat(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Name UFlowNodeBase::TryResolveDataPinAsName(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Name, EFlowPinType::Name> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsName(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_String UFlowNodeBase::TryResolveDataPinAsString(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_String, EFlowPinType::String> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsString(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Text UFlowNodeBase::TryResolveDataPinAsText(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Text, EFlowPinType::Text> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsText(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Enum UFlowNodeBase::TryResolveDataPinAsEnum(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Enum, EFlowPinType::Enum> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsEnum(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Vector UFlowNodeBase::TryResolveDataPinAsVector(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Vector, EFlowPinType::Vector> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsVector(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Rotator UFlowNodeBase::TryResolveDataPinAsRotator(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Rotator, EFlowPinType::Rotator> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsRotator(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Transform UFlowNodeBase::TryResolveDataPinAsTransform(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Transform, EFlowPinType::Transform> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsTransform(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_GameplayTag UFlowNodeBase::TryResolveDataPinAsGameplayTag(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_GameplayTag, EFlowPinType::GameplayTag> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsGameplayTag(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_GameplayTagContainer UFlowNodeBase::TryResolveDataPinAsGameplayTagContainer(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_GameplayTagContainer, EFlowPinType::GameplayTagContainer> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsGameplayTagContainer(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_InstancedStruct UFlowNodeBase::TryResolveDataPinAsInstancedStruct(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_InstancedStruct, EFlowPinType::InstancedStruct> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsInstancedStruct(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Object UFlowNodeBase::TryResolveDataPinAsObject(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Object, EFlowPinType::Object> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsObject(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
-}
-
-FFlowDataPinResult_Class UFlowNodeBase::TryResolveDataPinAsClass(const FName& PinName) const
-{
-	TResolveDataPinWorkingData<FFlowDataPinResult_Class, EFlowPinType::Class> WorkData;
-	if (!WorkData.TrySetupWorkingData(PinName, *this))
-	{
-		return WorkData.DataPinResult;
-	}
-
-	for (const FFlowPinValueSupplierData& SupplierData : WorkData.PinValueSupplierDatas)
-	{
-		WorkData.DataPinResult = IFlowDataPinValueSupplierInterface::Execute_TrySupplyDataPinAsClass(CastChecked<UObject>(SupplierData.PinValueSupplier), SupplierData.SupplierPinName);
-
-		if (WorkData.DataPinResult.Result == EFlowDataPinResolveResult::Success)
-		{
-			return WorkData.DataPinResult;
-		}
-	}
-
-	return WorkData.DataPinResult;
+#if WITH_EDITOR
+	ValidationLog.Note<UFlowNodeBase>(*Message, this);
+#endif
 }
