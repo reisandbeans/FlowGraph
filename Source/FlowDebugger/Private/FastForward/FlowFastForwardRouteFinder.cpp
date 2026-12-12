@@ -5,6 +5,7 @@
 #include "FlowSubsystem.h"
 #include "Nodes/Graph/FlowNode_CustomInput.h"
 #include "Nodes/Graph/FlowNode_CustomOutput.h"
+#include "Nodes/Graph/FlowNode_Start.h"
 #include "Nodes/Graph/FlowNode_SubGraph.h"
 
 #include "AssetRegistry/IAssetRegistry.h"
