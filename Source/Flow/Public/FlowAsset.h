@@ -589,8 +589,10 @@ public:
 
 protected:
 	/* Policy controlling when nodes implementing IFlowPreloadableInterface preload and flush their content.
-	 * Initialized from UFlowSettings defaults. Override InitializePreloadPolicy() in a subclass to set a unique policy. */
-	UPROPERTY(VisibleAnywhere, AdvancedDisplay, Category = Preload)
+	 * Initialized from UFlowSettings defaults. Override InitializePreloadPolicy() in a subclass to set a unique policy.
+	 * Transient: a saved copy would keep the settings of the day the asset was last opened in the editor,
+	 * and InitializePreloadPolicy keeps a valid policy, so a later change to the settings would never reach it. */
+	UPROPERTY(VisibleAnywhere, Transient, AdvancedDisplay, Category = Preload)
 	TInstancedStruct<FFlowPreloadPolicy> PreloadPolicy;
 
 	/* Override these functions to set up unique policy(ies) for a UFlowAsset subclass. */
