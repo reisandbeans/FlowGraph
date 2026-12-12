@@ -140,6 +140,7 @@ protected:
 public:
 	/* Dispatcher for ExecuteInput to ensure the AddOns get their ExecuteInput calls even if the node/addon. */
 	void ExecuteInputForSelfAndAddOns(const FName& PinName);
+	void ExecuteInputForAddOns(const FName& PinName);
 
 	/* Finish execution of node, it will call Cleanup. */
 	UFUNCTION(BlueprintCallable, Category = "FlowNode")
@@ -367,52 +368,6 @@ public:
 
 public:
 
-	// #FlowDataPinLegacy
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Bool", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Bool TryResolveDataPinAsBool(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Int", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Int TryResolveDataPinAsInt(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Float", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Float TryResolveDataPinAsFloat(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Name", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Name TryResolveDataPinAsName(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As String", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_String TryResolveDataPinAsString(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Text", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Text TryResolveDataPinAsText(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Enum", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Enum TryResolveDataPinAsEnum(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Vector", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Vector TryResolveDataPinAsVector(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Rotator", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Rotator TryResolveDataPinAsRotator(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Transform", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Transform TryResolveDataPinAsTransform(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As GameplayTag", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_GameplayTag TryResolveDataPinAsGameplayTag(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As GameplayTagContainer", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_GameplayTagContainer TryResolveDataPinAsGameplayTagContainer(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As InstancedStruct", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_InstancedStruct TryResolveDataPinAsInstancedStruct(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Object", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Object TryResolveDataPinAsObject(const FName& PinName) const;
-
-	UFUNCTION(BlueprintCallable, Category = DataPins, DisplayName = "Try Resolve DataPin As Class", meta = (DeprecatedFunction, DeprecationMessage = "Use TryResolveDataPin (in blueprint) or TryResolveDataPinValue(s) (in code) instead"))
-	FFlowDataPinResult_Class TryResolveDataPinAsClass(const FName& PinName) const;
-	// --
 
 protected:
 	bool TryAddValueToFormatNamedArguments(const FFlowNamedDataPinProperty& NamedDataPinProperty, FFormatNamedArguments& InOutArguments) const;
@@ -445,8 +400,6 @@ protected:
 
 #if WITH_EDITOR
 public:
-	virtual void PostLoad() override;
-
 	void SetGraphNode(UEdGraphNode* NewGraphNode);
 	UEdGraphNode* GetGraphNode() const { return GraphNode; }
 
@@ -484,10 +437,6 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "FlowNode", meta = (Categories = "Flow.NodeStyle"))
 	FGameplayTag NodeDisplayStyle = FlowNodeStyle::Node;
-
-	/* Deprecated NodeStyle, replaced by NodeDisplayStyle. */
-	UPROPERTY(meta = (DeprecatedProperty, DeprecationMessage = "Use the NodeDisplayStyle instead."))
-	EFlowNodeStyle NodeStyle = EFlowNodeStyle::Invalid;
 
 	/* Set Node Style to custom to use your own color for this node (if using Flow.NodeStyle.Custom). */
 	UPROPERTY(EditDefaultsOnly, Category = "FlowNode", DisplayName = "Custom Node Color")
@@ -560,9 +509,6 @@ public:
 	 * contributed by attached addons are outside the scope of a CDO and are not reported here.
 	 */
 	virtual void GetCatalogPins(TArray<FFlowPin>& OutInputPins, TArray<FFlowPin>& OutOutputPins) const {}
-
-protected:
-	void EnsureNodeDisplayStyle();
 #endif // WITH_EDITOR
 
 public:
@@ -588,6 +534,17 @@ protected:
 	 * giving the implementor a chance to update their NodeConfigText (via SetNodeConfigText). */
 	UFUNCTION(BlueprintNativeEvent, Category = "FlowNode")
 	void UpdateNodeConfigText();
+
+//////////////////////////////////////////////////////////////////////////
+// SaveGame support
+
+public:
+	UFUNCTION(BlueprintNativeEvent, Category = "FlowNode")
+	bool ShouldSave();
+
+protected:
+	UFUNCTION(BlueprintNativeEvent, Category = "FlowNode")
+	void OnSave();
 
 //////////////////////////////////////////////////////////////////////////
 // Debug support
