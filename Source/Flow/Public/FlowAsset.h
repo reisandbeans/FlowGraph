@@ -25,7 +25,6 @@
 class UFlowNode_SubGraph;
 class UFlowNode_CustomOutput;
 class UFlowNode_CustomInput;
-class UFlowNode_Start;
 class UFlowInjectComponentsManager;
 struct FFlowPreloadPolicy;
 struct FFlowPinConnectionPolicy;
@@ -59,7 +58,6 @@ public:
 	friend class FFlowAssetDetails;
 	friend class FFlowNode_SubGraphDetails;
 	friend class UFlowGraphSchema;
-	friend class UFlowImportUtils;
 	friend struct FFlowDeferredTransitionScope;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Flow Asset")
@@ -154,8 +152,6 @@ protected:
 	TArray<TSubclassOf<UFlowNodeBase>> AllowedInSubgraphNodeClasses;
 	TArray<TSubclassOf<UFlowNodeBase>> DeniedInSubgraphNodeClasses;
 
-	TSubclassOf<UFlowNode_Start> StartNodeClass;
-
 	bool bStartNodePlacedAsGhostNode = false;
 
 private:
@@ -233,7 +229,7 @@ protected:
 
 public:
 	UFUNCTION(BlueprintPure, Category = "FlowAsset")
-	virtual UFlowNode_Start* GetDefaultEntryNode() const;
+	virtual UFlowNode* GetDefaultEntryNode() const;
 	
 	/* Re-mints the NodeGuid of any UFlowNodeAddOn (at any nesting depth) whose Guid collides with
 	 * one already seen earlier in the walk, keeping the first occurrence of each Guid unchanged.

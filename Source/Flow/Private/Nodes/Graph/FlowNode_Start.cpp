@@ -14,11 +14,6 @@ UFlowNode_Start::UFlowNode_Start()
 	OutputPins = {UFlowNode::DefaultOutputPin};
 }
 
-void UFlowNode_Start::Execute()
-{
-	TriggerFirstOutput(true);
-}
-
 void UFlowNode_Start::ExecuteInput(const FName& PinName)
 {
 	TriggerFirstOutput(true);

@@ -27,8 +27,6 @@ protected:
 	TScriptInterface<IFlowDataPinValueSupplierInterface> FlowDataPinValueSupplierInterface;
 
 public:
-	virtual void Execute();
-
 	// IFlowCoreExecutableInterface
 	virtual void ExecuteInput(const FName& PinName) override;
 	// --

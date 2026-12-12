@@ -13,33 +13,17 @@ UFlowNode_ComponentObserver::UFlowNode_ComponentObserver()
 	Category = TEXT("Actor");
 #endif
 
-	InputPins = {
-		FFlowPin(TEXT("Start")),
-		FFlowPin(TEXT("Stop")),
-		FFlowPin(TEXT("Reset"))
-	};
-	OutputPins = {
-		FFlowPin(TEXT("Out")),
-		FFlowPin(TEXT("Success")),
-		FFlowPin(TEXT("Completed")),
-		FFlowPin(TEXT("Stopped"))
-	};
+	InputPins = {FFlowPin(TEXT("Start")), FFlowPin(TEXT("Stop"))};
+	OutputPins = {FFlowPin(TEXT("Success")), FFlowPin(TEXT("Completed")), FFlowPin(TEXT("Stopped"))};
 }
 
 void UFlowNode_ComponentObserver::ExecuteInput(const FName& PinName)
 {
 	if (IdentityTags.IsValid())
 	{
-		if (PinName == TEXT("Reset"))
-		{
-			SuccessCount = 0;
-			StartObserving();
-			TriggerFirstOutput(false);
-		}
-		else if (PinName == TEXT("Start"))
+		if (PinName == TEXT("Start"))
 		{
 			StartObserving();
-			TriggerFirstOutput(false);
 		}
 		else if (PinName == TEXT("Stop"))
 		{
@@ -189,7 +173,7 @@ void UFlowNode_ComponentObserver::OnComponentUnregistered(UFlowComponent* Compon
 void UFlowNode_ComponentObserver::OnEventReceived()
 {
 	SuccessCount++;
-	TriggerOutput(TEXT("Success"));
+	TriggerFirstOutput(false);
 
 	if (SuccessLimit > 0 && SuccessCount == SuccessLimit)
 	{

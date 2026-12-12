@@ -58,7 +58,6 @@ UFlowAsset::UFlowAsset(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 	, AllowedNodeClasses({UFlowNodeBase::StaticClass()})
 	, AllowedInSubgraphNodeClasses({UFlowNode_SubGraph::StaticClass()})
-	, StartNodeClass(UFlowNode_Start::StaticClass())
 {
 	if (!AssetGuid.IsValid())
 	{
@@ -674,9 +673,9 @@ TArray<UFlowNode*> UFlowAsset::GetNodesInExecutionOrder(UFlowNode* FirstIterated
 	return FoundNodes;
 }
 
-UFlowNode_Start* UFlowAsset::GetDefaultEntryNode() const
+UFlowNode* UFlowAsset::GetDefaultEntryNode() const
 {
-	UFlowNode_Start* FirstStartNode = nullptr;
+	UFlowNode* FirstStartNode = nullptr;
 
 	for (const TPair<FGuid, UFlowNode*>& Node : ObjectPtrDecay(Nodes))
 	{
@@ -686,7 +685,7 @@ UFlowNode_Start* UFlowAsset::GetDefaultEntryNode() const
 			{
 				return StartNode;
 			}
-			if (FirstStartNode == nullptr)
+			else if (FirstStartNode == nullptr)
 			{
 				FirstStartNode = StartNode;
 			}
@@ -1285,7 +1284,7 @@ void UFlowAsset::StartFlow(IFlowDataPinValueSupplierInterface* DataPinValueSuppl
 
 	PreStartFlow();
 
-	if (UFlowNode_Start* ConnectedEntryNode = GetDefaultEntryNode())
+	if (UFlowNode* ConnectedEntryNode = GetDefaultEntryNode())
 	{
 		RecordedNodes.Add(ConnectedEntryNode);
 
@@ -1294,7 +1293,7 @@ void UFlowAsset::StartFlow(IFlowDataPinValueSupplierInterface* DataPinValueSuppl
 			ExternalPinSuppliedNode->SetDataPinValueSupplier(DataPinValueSupplier);
 		}
 
-		ConnectedEntryNode->Execute();
+		ConnectedEntryNode->TriggerFirstOutput(true);
 	}
 }
 

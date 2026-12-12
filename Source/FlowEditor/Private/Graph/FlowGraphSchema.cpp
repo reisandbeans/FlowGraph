@@ -243,7 +243,7 @@ void UFlowGraphSchema::CreateDefaultNodesForGraph(UEdGraph& Graph) const
 	FVector2f NodeOffset = FVector2f::ZeroVector;
 
 	// Start node
-	CreateDefaultNode(Graph, AssetClassDefaults->StartNodeClass, NodeOffset, AssetClassDefaults->bStartNodePlacedAsGhostNode);
+	CreateDefaultNode(Graph, UFlowNode_Start::StaticClass(), NodeOffset, AssetClassDefaults->bStartNodePlacedAsGhostNode);
 
 	// Add default nodes for all the CustomInputs
 	if (IsValid(AssetClassDefaults))

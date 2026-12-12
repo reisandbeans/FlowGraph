@@ -466,11 +466,11 @@ void UFlowSubsystem::OnGameLoaded(TArray<FFlowComponentSaveData>& FlowComponents
 	LoadedSaveGame->FlowInstances = FlowInstances;
 }
 
-UFlowAsset* UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const FString& SavedAssetInstanceName, const bool bAllowMultipleInstances)
+void UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, const FString& SavedAssetInstanceName, const bool bAllowMultipleInstances)
 {
 	if (FlowAsset == nullptr || SavedAssetInstanceName.IsEmpty())
 	{
-		return nullptr;
+		return;
 	}
 
 	if (const FFlowAssetSaveData* AssetRecord = GetLoadedAssetRecord(Owner, FlowAsset, SavedAssetInstanceName))
@@ -478,11 +478,8 @@ UFlowAsset* UFlowSubsystem::LoadRootFlow(UObject* Owner, UFlowAsset* FlowAsset, 
 		if (UFlowAsset* LoadedInstance = CreateRootFlow(Owner, FlowAsset, bAllowMultipleInstances))
 		{
 			LoadedInstance->LoadInstance(*AssetRecord);
-			return LoadedInstance;
 		}
 	}
-
-	return nullptr;
 }
 
 void UFlowSubsystem::LoadSubFlow(UFlowNode_SubGraph* SubGraphNode, const FString& SavedAssetInstanceName)
